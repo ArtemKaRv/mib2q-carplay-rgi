@@ -400,10 +400,17 @@ if [ ! -f "$ENV_FILE" ]; then
         PASS_HEX=$(sqlite3 /mnt/persist/var/fw/persistence.sqlite \
             "SELECT hex(substr(d.value,4)) FROM \"persistence-data\" d JOIN \"persistence-partitions\" p ON p.id=d.partition WHERE p.name=28836065 AND d.key=39 LIMIT 1;" 2>/dev/null || true)
         if [ -n "$PASS_HEX" ]; then
-            PASS=$("$MP" -c "import ubinascii; print(ubinascii.unhexlify('$PASS_HEX').decode())" 2>/dev/null || true)
+            PASS=$("$MP" -c "import ubinascii; b=ubinascii.unhexlify('$PASS_HEX'); i=b.find(b'\x00'); print((b[:i] if i>=0 else b).decode())" 2>/dev/null || true)
         fi
     fi
     [ -n "$PASS" ] || PASS="11-qq-AA"
+    _sh_sq() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+    BT_MAC_SQ=$(_sh_sq "$BT_MAC")
+    DEV_MAC_SQ=$(_sh_sq "$DEV_MAC")
+    SSID_SQ=$(_sh_sq "$SSID")
+    PASS_SQ=$(_sh_sq "$PASS")
+    CHAN_SQ=$(_sh_sq "$CHAN")
+    AP_IP_SQ=$(_sh_sq "$AP_IP")
     cat > "$ENV_FILE" <<ENVEOF
 # Auto-generated on HU by P5092 wireless installer
 export MHI2Q_CP_RECEIVER=stock210
@@ -416,15 +423,15 @@ export MHI2Q_CP_PAIRING_DIR=/mnt/persist/mhi2q-carplay/pairing
 export OWNER_FILE=/mnt/persist/.mhi2q_dio_generation
 export MHI2Q_REQUIRE_BRIDGE_QUIESCE=1
 export MHI2Q_CP_IE_INDEX=0
-export MHI2Q_CP_BT_MAC='$BT_MAC'
-export MHI2Q_CP_DEVICE_ID='$DEV_MAC'
+export MHI2Q_CP_BT_MAC='$BT_MAC_SQ'
+export MHI2Q_CP_DEVICE_ID='$DEV_MAC_SQ'
 export MHI2Q_CP_MODEL='AudiMIB2Q'
 export MHI2Q_CP_SERIAL='P5092MU1329'
 export MHI2Q_CP_HARDWARE='MHI2Q'
-export MHI2Q_CP_SSID='$SSID'
-export MHI2Q_CP_PASSPHRASE='$PASS'
-export MHI2Q_CP_CHANNEL='$CHAN'
-export MHI2Q_CP_IP_ADDRESS='$AP_IP'
+export MHI2Q_CP_SSID='$SSID_SQ'
+export MHI2Q_CP_PASSPHRASE='$PASS_SQ'
+export MHI2Q_CP_CHANNEL='$CHAN_SQ'
+export MHI2Q_CP_IP_ADDRESS='$AP_IP_SQ'
 ENVEOF
     chmod 600 "$ENV_FILE"
     echo "  generated $ENV_FILE (SSID=$SSID, CH=$CHAN, IP=$AP_IP)"
@@ -500,6 +507,11 @@ if [ -f "$RC.carplay_wireless_stock" ]; then
 fi
 
 H=/mnt/app/root/hooks
+# Stop running wireless supervisor & daemon cleanly before removing hooks
+[ -d "$H" ] && : > "$H/disable_wireless" 2>/dev/null || true
+if command -v slay >/dev/null 2>&1; then
+    slay -f wireless_dio_supervisor_bin mhi2q-wireless-daemon wireless_runtime 2>/dev/null || true
+fi
 for f in libcarplay_wireless_stock210.so libcarplay_wireless_apac.so libdio_receiver_bridge.so \
          mhi2q-wireless-daemon dio_owner_exec wireless_dio_supervisor_bin wireless_runtime \
          mhi2q_mdns_probe si_control_client wireless_dio_supervisor.sh wireless_si_runtime.sh \
@@ -512,6 +524,8 @@ MP="${CARPLAY_MICROPYTHON:-}"
 if [ -z "$MP" ]; then
     for p in "$D/../apps/sbin/beta/micropython" "$D/../apps/sbin/micropython" \
              /fs/sda0/apps/sbin/beta/micropython /fs/sda1/apps/sbin/beta/micropython \
+             /fs/sda0/apps/sbin/micropython /fs/sda1/apps/sbin/micropython \
+             /net/mmx/fs/sda0/apps/sbin/beta/micropython /net/mmx/fs/sda1/apps/sbin/beta/micropython \
              /mnt/app/armle/usr/bin/micropython /usr/bin/micropython /bin/micropython \
              "$(command -v micropython 2>/dev/null || true)"; do
         if [ -n "$p" ] && [ -f "$p" ]; then MP="$p"; break; fi
@@ -529,7 +543,11 @@ find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreInc
 find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreIncredibleBash" -name '*.sh' -exec chmod 755 {} +
 sh -n "$INST/custom.sh"
 sh -n "$UNINST/custom.sh"
+sh -n "$INST/wireless/scripts/wireless_wifi_sync.sh"
+sh -n "$INST/wireless/scripts/wireless_dio_supervisor.sh"
+sh -n "$INST/wireless/scripts/wireless_si_runtime.sh"
 python3 -m py_compile "$INST/wireless/setup_wireless.py"
+find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreIncredibleBash" -type d -name '__pycache__' -exec rm -rf {} +
 
 (cd "$OUT" && zip -qr luka-wireless-p5092-auto.zip install_wireless_MoreIncredibleBash uninstall_wireless_MoreIncredibleBash)
 echo "CRLF in new .sh: $(find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreIncredibleBash" -name '*.sh' -exec grep -l $'\r' {} + | wc -l)"
