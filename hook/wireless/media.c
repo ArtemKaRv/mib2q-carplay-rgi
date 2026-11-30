@@ -273,7 +273,7 @@ int cp_media_prepare(void *owner,void *session,void *request,cp_pair_connection 
         }
         if(err || slot<0){err=kUnsupportedErr;goto exit;}
         struct media_stream *s=&pending.streams[slot];
-        if(s->active || pending.used_count==HISTORY){err=kStateErr;goto exit;}
+        if(s->active || s->rtcp || pending.used_count==HISTORY){err=kStateErr;goto exit;}
         uint64_t id=(uint64_t)number(desc,"streamConnectionID",&err);
         uint64_t format=0;
         if(err || !id){err=kParamErr;goto exit;}

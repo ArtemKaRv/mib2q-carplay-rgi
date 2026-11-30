@@ -72,8 +72,10 @@ public final class TransportDevicePolicy {
     }
 
     private static synchronized boolean wireless(TMDevice device) {
-        if (device == null || !device.isCarplayDevice()) return false;
-        Integer transport = (Integer)transports.get(device.getUniqueID().address);
+        if (device == null || !device.isCarplayDevice() || !wirelessAllowed) return false;
+        String address = device.getUniqueID().address;
+        if (isRefused(address)) return false;
+        Integer transport = (Integer)transports.get(address);
         return transport != null && transport.intValue() == WLAN;
     }
 

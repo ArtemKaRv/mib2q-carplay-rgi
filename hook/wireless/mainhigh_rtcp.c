@@ -425,9 +425,13 @@ void cp_rtcp_endpoint_set_peer(cp_rtcp_endpoint *ep, const struct sockaddr *from
 int cp_rtcp_endpoint_on_rtp(cp_rtcp_endpoint *ep, uint16_t seq, uint64_t now_ns)
 {
     if (!ep) return 1;
+    uint64_t now = now_ns ? now_ns : rtcp_now_ns();
     pthread_mutex_lock(&ep->lock);
-    int fresh = cp_rtcp_observe_seq(&ep->tracker, seq, now_ns ? now_ns : rtcp_now_ns());
+    uint64_t gaps_before = ep->tracker.gap_events;
+    int fresh = cp_rtcp_observe_seq(&ep->tracker, seq, now);
+    int new_gap = (ep->tracker.gap_events > gaps_before);
     pthread_mutex_unlock(&ep->lock);
+    if (new_gap) send_due_nacks(ep, now);
     return fresh;
 }
 
@@ -437,12 +441,14 @@ void cp_rtcp_endpoint_stop(cp_rtcp_endpoint *ep)
     ep->stop = 1;
     if (ep->fd >= 0) {
         shutdown(ep->fd, SHUT_RDWR);
-        close(ep->fd);
-        ep->fd = -1;
     }
     if (ep->thread_started) {
         pthread_join(ep->thread, NULL);
         ep->thread_started = 0;
+    }
+    if (ep->fd >= 0) {
+        close(ep->fd);
+        ep->fd = -1;
     }
     pthread_mutex_destroy(&ep->lock);
     rtcp_erase(ep, sizeof(*ep));
