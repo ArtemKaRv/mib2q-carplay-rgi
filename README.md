@@ -1,383 +1,247 @@
-# MHI2Q CarPlay cluster integration
+<div align="center">
 
-Bring CarPlay maps, turn-by-turn directions, calls and album art to your Audi Virtual Cockpit —
-the digital instrument panel behind the steering wheel. Cars with an external amplifier also
-get 5.1 surround sound.
+# MHI2Q CarPlay · Virtual Cockpit & Native Wireless
 
-This mod is for **Audi MHI2Q** infotainment systems. After installation, connect your iPhone by
-USB and use CarPlay as usual. See [compatibility and installation](#installation) before starting.
+**Full Apple CarPlay integration for Audi MHI2Q — Virtual Cockpit maps, 3D turn guidance, HUD, 5.1 Spatial Audio & UpMix, cluster calls, and experimental Native Wireless CarPlay.**
 
-**Use at your own risk.** This mod changes the MMI system software. The installer saves backups
-of the system files it replaces, but these do not guarantee recovery from a failed installation.
-The authors are not responsible for damage, bricked units or warranty issues.
+[![Build & Release](https://github.com/ArtemKaRv/mib2q-carplay-rgi/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/ArtemKaRv/mib2q-carplay-rgi/actions/workflows/build-and-release.yml)
+[![Platform](https://img.shields.io/badge/Platform-Audi%20MHI2Q%20(QNX%206.5%20ARMv7)-000000?style=flat&logo=audi&logoColor=white)](#compatibility)
+[![Wireless](https://img.shields.io/badge/Wireless%20CarPlay-Experimental%20(P5092)-0A84FF?style=flat&logo=apple&logoColor=white)](#wireless-carplay)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat)](LICENSE)
 
-<a id="gallery"></a>
+[Gallery](#-gallery) • [What's New](#-whats-new-in-this-fork) • [Compatibility](#-compatibility) • [Installation](#-installation) • [Wireless CarPlay](#-wireless-carplay) • [Settings](#%EF%B8%8F-carplay-settings) • [Docs](#-documentation)
+
+</div>
+
+---
+
+> [!CAUTION]
+> **Use at your own risk.** This mod modifies MMI system files. Always verify your exact firmware train before installing — **installing on older/unsupported firmware can leave the MMI stuck on the Audi logo**. Automatic backups (`.carplay-stock`) are created before every change, and a one-click uninstaller is included, but recovery is never guaranteed.
+
+---
+
+## ✨ What's New in This Fork
+
+Built on top of [`luka-dev/mib2q-carplay-rgi`](https://github.com/luka-dev/mib2q-carplay-rgi) with focused stability, UX, and wireless upgrades:
+
+| Area | Improvement |
+| --- | --- |
+| **Clean GPU AltScreen** | Removed PRISM waiting animation & watermark from `altscreen_render` — pure black waiting state with zero-copy hardware OMX → Adreno 320 `EGLImage` presentation. |
+| **MainHigh 102 UDP RTCP** | Added wrap-safe 16-bit RTP sequence tracking, immediate bounded `PT=213` NACK retransmission, `PT=214` AEAD unwrap, and `PT=212` NTP/RTP clock sync. |
+| **Live MMI Wi-Fi Sync** | `wireless_wifi_sync.sh` tracks live `uap0` SSID, channel, IP, MAC, and hotspot passphrase in RAM (zero eMMC writes) and restarts the supervisor automatically on changes. |
+| **Connection & RFCOMM Recovery** | Bounded exponential backoff on cold-boot BT peers and RFCOMM drops without disrupting active IP media; call & charging-USB preemption guards; orphan DIO cleanup. |
+| **One-Click Auto-Installer & CI** | Automated M.I.B. installer (`install_wireless_MoreIncredibleBash`) with fixed `apps/sbin/beta/micropython` discovery + GitHub Actions CI & Release pipeline. |
+
+---
 
 ## 🎨 Gallery
 
-**Virtual Cockpit: CarPlay map on the cluster, route guidance beside it**
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/gallery/vc_rs4_night_nav.jpeg" width="100%" /><br/>
+      <sub><b>Virtual Cockpit — Sport Night Navigation</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/gallery/maneuver_demo.gif" width="100%" /><br/>
+      <sub><b>3D Turn Arrows & Lane Guidance</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/gallery/vc_day_nav.jpeg" width="100%" /><br/>
+      <sub><b>Day Mode Cluster Map</b></sub>
+    </td>
+    <td align="center">
+      <img src="assets/gallery/vc_night_nav.jpeg" width="100%" /><br/>
+      <sub><b>Night Mode Cluster Map</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/gallery/vc_full_map.jpeg" width="100%" /><br/>
+      <sub><b>Expanded Full Map View</b></sub>
+    </td>
+    <td align="center">
+      <img src="assets/gallery/vc_lane_guidance.jpeg" width="100%" /><br/>
+      <sub><b>Lane Guidance & Distance Bar</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/gallery/pdc_over_carplay.jpeg" width="100%" /><br/>
+      <sub><b>PDC Overlay Beside CarPlay</b></sub>
+    </td>
+    <td align="center">
+      <img src="assets/gallery/cover_art.jpeg" width="100%" /><br/>
+      <sub><b>Album Art on Virtual Cockpit</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/gallery/upmix_mmi_level.jpeg" width="100%" /><br/>
+      <sub><b>5.1 CarPlay UpMix in MMI Sound Menu</b></sub>
+    </td>
+    <td align="center">
+      <img src="assets/gallery/spatial_audio_now_playing.jpeg" width="100%" /><br/>
+      <sub><b>Apple Music Spatial Audio (5.1)</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/gallery/IMG_6302.jpeg" width="100%" /><br/>
+      <sub><b>Head-Up Display — Turn Guidance</b></sub>
+    </td>
+    <td align="center">
+      <img src="assets/gallery/IMG_0599.jpeg" width="100%" /><br/>
+      <sub><b>Head-Up Display — Lane Info</b></sub>
+    </td>
+  </tr>
+</table>
 
-<p align="center">
-  <img src="assets/gallery/vc_rs4_night_nav.jpeg" width="39%" />
-  <img src="assets/gallery/maneuver_demo.gif" width="52%" />
-</p>
-<p align="center">
-  <img src="assets/gallery/vc_day_nav.jpeg" width="45%" />
-  <img src="assets/gallery/vc_night_nav.jpeg" width="45%" />
-</p>
-<p align="center">
-  <img src="assets/gallery/vc_full_map.jpeg" width="52%" />
-  <img src="assets/gallery/vc_lane_guidance.jpeg" width="39%" />
-</p>
-
-**Audi front PDC no longer hides CarPlay** · **Cover art on the cluster**
-
-<p align="center">
-  <img src="assets/gallery/pdc_over_carplay.jpeg" width="45%" />
-  <img src="assets/gallery/cover_art.jpeg" width="45%" />
-</p>
-
-**CarPlay calls on the cluster phone tab**
-
+<details>
+<summary><b>📞 Virtual Cockpit Phone Tab Screenshots (Calls, Recents, Favorites)</b></summary>
+<br/>
 <p align="center">
   <img src="assets/gallery/vc_incoming_call.jpeg" width="31%" />
   <img src="assets/gallery/vc_call_list.jpeg" width="28%" />
   <img src="assets/gallery/vc_phone_favorites.jpeg" width="33%" />
 </p>
+</details>
 
-**5.1 sound: CarPlay UpMix in the MMI · Spatial Audio from Apple Music**
+---
 
-<p align="center">
-  <img src="assets/gallery/upmix_mmi_level.jpeg" width="55%" />
-  <img src="assets/gallery/spatial_audio_now_playing.jpeg" width="31%" />
-</p>
+## 🚀 Key Features
 
-**Head-up display**
+- **🗺️ Virtual Cockpit & HUD** — Full CarPlay map behind the steering wheel (Classic, Sport, Expanded views, `VIEW` toggle, steering-wheel zoom), 3D turn arrows, roundabout exits, lane guidance, scrolling road names, ETA toggle (`OK` roller), and HUD projection.
+- **🔊 5.1 Surround & Spatial Audio** — Native 5.1 Spatial Audio / Dolby Atmos for Apple Music and real-time stereo **UpMix** (`Off / Normal / Intense`) for Spotify / YouTube Music on external MOST amplifiers (**B&O / Bose**). Automatically falls back to stereo on internal amplifiers.
+- **📞 Cluster Calls & Controls** — Incoming/active calls, timer, recents, favorites, and keypad on the VC phone tab; MMI touchpad swipe navigation; short-press Siri on steering wheel; optional console shortcuts (`NAV/MAP`, `MEDIA`, `TEL`, `RADIO`); non-blocking front PDC overlay; vehicle telemetry (speed, fuel range, outside temp) sent to iPhone.
+- **📡 Native Wireless CarPlay *(Experimental, P5092)*** — Uses the head unit's built-in Wi-Fi hotspot (`uap0`) + grafted `btstack` without external dongles. Includes live Wi-Fi parameter sync, MainHigh 102 RTCP control, and RFCOMM recovery.
 
-<p align="center">
-  <img src="assets/gallery/IMG_6302.jpeg" width="45%" />
-  <img src="assets/gallery/IMG_0599.jpeg" width="45%" />
-</p>
+---
 
-<a id="contents"></a>
+## ✅ Compatibility
 
-## 📍 Contents
+> [!WARNING]
+> **Update your MMI firmware before installing.** The installer does **not** update firmware. If it warns about an unverified train, stop immediately. Stuck on the Audi logo? See the [recovery guide](https://github.com/luka-dev/mib2q-carplay-rgi/issues/24#issuecomment-5849641990).
 
-- [Gallery](#gallery)
-- [Installation](#installation) · [Compatibility](#requirements) · [Uninstall](#uninstall)
-- [Features](#features) · [CarPlay settings](#mmi-settings)
-- [Troubleshooting and logs](#logging)
-- [Build from source](#build) · [Technical documentation](#documentation)
-- [Help wanted](#help-wanted) · [License](#license) · [References](#references)
+| Region | Verified MMI Software Versions | Wired + VC/HUD | 5.1 Spatial / UpMix | Wireless *(Exp.)* |
+| :--- | :--- | :---: | :---: | :---: |
+| **ER** — Europe / RoW | `MHI2Q_ER_AUG22_P5092`, `MHI2Q_ER_AUG22_P5152` | ✅ | ✅ *(B&O / Bose)* | ✅ *(P5092)* |
+| **US** — North America | `MHI2Q_US_AUG22_P5087`, `MHI2Q_US_AUG22_P5145` | ✅ | ✅ *(B&O / Bose)* | 🧪 |
+| **JP** — Japan | `MHI2Q_JP_AUG22_P1017` | ✅ | ✅ *(B&O / Bose)* | — |
+| **CN** — China | `MHI2Q_CN_AUG22_K1004`, `MHI2Q_CN_AUG22_P1404` | ✅ | UpMix only | — |
 
-<a id="installation"></a>
-<a id="deployment"></a>
+**Prerequisites:**
+- **Audi MHI2Q** unit + **Audi Virtual Cockpit** (analog clusters are not supported).
+- Working SD card with [**M.I.B. (More Incredible Bash)**](https://github.com/Mr-MIBonk/M.I.B._More-Incredible-Bash) and access to the **Green Engineering Menu (GEM)**.
+- Uninstall any other CarPlay cluster mods (MIBSI, mibr, CarPlay-AltScreen) first. Upgrading directly over stock `luka-dev` is supported.
+
+---
 
 ## 📦 Installation
 
-> [!WARNING]
-> **UPDATE YOUR MMI SOFTWARE BEFORE INSTALLING THIS MOD.**
->
-> Your MMI must already be running one of the latest versions, example listed below.
-> **Installing on older or unsupported software can brick the MMI** — it may stop at the Audi
-> logo and no longer start normally. Use the correct firmware for your unit and region.
->
-> The CarPlay installer does **not** update your MMI firmware. If it warns about an unsupported
-> version, stop and resolve that first. **Do not run it again to bypass the warning.**
->
-> Already stuck on the logo? Follow the [recovery guide](https://github.com/luka-dev/mib2q-carplay-rgi/issues/24#issuecomment-5849641990).
+Download the prepared package from the [Releases](https://github.com/ArtemKaRv/mib2q-carplay-rgi/releases) page (**Assets** section — do not use *Source code*):
+- `mib2q-carplay-clean-*.zip` — Wired CarPlay + VC/HUD + 5.1 Audio (no watermark/PRISM).
+- `mib2q-wireless-p5092-auto-*.zip` — Everything above **+ Native Wireless CarPlay** for `P5092_MU1329`.
 
-<a id="requirements"></a>
+### Step-by-Step (M.I.B. SD Card)
 
-### Check compatibility first
-
-You need:
-
-- An **Audi MHI2Q** infotainment system running one of the versions below. Check the full
-  software version in your MMI's version information screen; the car model alone is not enough.
-- **Audi Virtual Cockpit**, the fully digital instrument panel. Analog instruments are not supported.
-- An SD card with **M.I.B. (More Incredible Bash)** already set up, and access to the
-  **Green Engineering Menu (GEM)**. This guide starts from a working M.I.B. setup.
-- The prepared CarPlay installation archive (`install_*.zip`) from the
-  [Releases page](https://github.com/luka-dev/mib2q-carplay-rgi/releases).
-  Download it from the release's **Assets** section. The **Source code** ZIP is not an installation package.
-
-| Region | Supported MMI software versions (feature limits below) |
-| --- | --- |
-| **US** — North America | `MHI2Q_US_AUG22_P5087`, `MHI2Q_US_AUG22_P5145` |
-| **ER** — Europe / rest of world | `MHI2Q_ER_AUG22_P5092`, `MHI2Q_ER_AUG22_P5152` |
-| **JP** — Japan | `MHI2Q_JP_AUG22_P1017` |
-| **CN** — China | `MHI2Q_CN_AUG22_K1004`, `MHI2Q_CN_AUG22_P1404` (development version) |
-
-**Sound system:** external amplifiers used with these MHI2Q systems, including
-**B&O and Bose**, can carry 5.1 sound and stereo UpMix. Native Spatial Audio also
-requires a supported firmware profile; see the CN limitation below. Cars using
-the MMI's built-in amplifier keep normal stereo sound; the map, calls and other
-cluster features are still available.
-
-**CN:** the public `MHI2Q-2026-11-04` release supports K1004 installation and
-stereo UpMix, but does **not** enable native Spatial Audio on it. The development
-version adds P1404 installation support and separate buffered-audio profiles for
-K1004 and P1404; native Spatial Audio playback still needs validation on both
-firmwares. Decoder queue optimization and the experimental wireless integration
-remain unavailable on these CN libraries. CN `P1002` is a different firmware and
-is not covered by these entries.
-
-**Other CarPlay mods:** uninstall any other CarPlay mods using their own uninstallers before
-proceeding. Conflicting mods can cause malfunctions or brick the MMI.
-
-<a id="install-with-mib"></a>
-
-### Install with M.I.B.
-
-If you have not set up M.I.B. yet, follow the instructions in the
-[M.I.B. GitHub repository](https://github.com/Mr-MIBonk/M.I.B._More-Incredible-Bash) first.
-
-1. **Unzip the installation package on your computer.**
-   Open the `install_MoreIncredibleBash` folder inside it.
-
-2. **Copy its `mod` folder to your M.I.B. SD card.**
-   Put it at the top level of the card, alongside the existing `apps` and `esd` folders.
-   Merge the folders and replace matching files if asked. Keep all files inside `carplay` together.
-
+1. **Extract** the archive and copy the `mod/` folder to the **root** of your M.I.B. SD card (merge/replace if prompted):
    ```text
    M.I.B. SD card/
-   ├── apps/                 <- already on the card
-   ├── esd/                  <- already on the card
+   ├── apps/                 # existing M.I.B. folder (contains apps/sbin/beta/micropython)
+   ├── esd/                  # existing M.I.B. folder
    └── mod/
-       ├── custom.sh
+       ├── custom.sh         # must be directly inside mod/
        ├── command.sh
-       └── carplay/          <- copy this folder with all its contents
+       └── ...
    ```
+2. **Disconnect your iPhone** and insert the card into **SD1**.
+3. Open **GEM** ([key combinations](https://github.com/Mr-MIBonk/M.I.B._More-Incredible-Bash/wiki/%22hidden-menus%22---key-combinations)) → **m.i.b. → Advanced Settings → Run Custom Script** *(or **Run individual script** on older M.I.B.)*.
+4. Wait until you see `DONE!` (includes a 20 s sync wait — do **not** pull power or SD1 early).
+5. **Reboot the MMI** with the iPhone still disconnected, then reconnect once fully booted.
 
-   Check that `custom.sh` is directly inside `mod`. Do not put the outer
-   `install_MoreIncredibleBash` folder on the card.
+---
 
-3. **Disconnect your iPhone and insert the card into SD1.**
-   CarPlay must be disconnected while the installer runs.
+## 📡 Wireless CarPlay
 
-4. **Open the Green Engineering Menu and run the installer.**
-   Find the button combination for your car in the
-   [M.I.B. menu and reboot shortcuts](https://github.com/Mr-MIBonk/M.I.B._More-Incredible-Bash/wiki/%22hidden-menus%22---key-combinations).
-   Select **m.i.b. → Advanced Settings → Run Custom Script**.
-   On M.I.B. V3.7.1 and older, the same option is called **Run individual script**.
+For `mib2q-wireless-p5092-auto-*.zip`:
 
-5. **Wait for the completion message.**
-   The installer checks the files and saves backups before replacing system files.
-   At the end, it spends another 20 seconds saving changes. Wait until you see:
+- **Before installing (or anytime after):** enable the **Wi-Fi Hotspot** in MMI settings (`Connection Manager → Wi-Fi`).
+- **Automatic live Wi-Fi sync:** `wireless_dio_supervisor.sh` reads your live `SSID`, `Channel`, `IP`, `MAC`, and hotspot passphrase (falling back to `11-qq-AA` if unreadable) directly in RAM — changing Wi-Fi settings in the MMI automatically restarts the supervisor with the updated credentials without rebooting or writing to eMMC.
+- **Safe instant disable:** create `/mnt/app/root/hooks/disable_wireless` to pause wireless CarPlay while keeping wired CarPlay active.
+- **Logs:** `/tmp/wireless_carplay.log`.
 
-   ```text
-   DONE (install). Reboot the HU to load.
-   ```
-
-   Here, **HU** means the MMI head unit. Do not restart it or remove the card while the
-   installer is still running. If it reports a failure, record the message and resolve it
-   before continuing.
-
-6. **Restart the MMI with the iPhone still disconnected.**
-   Use the **Reboot** combination for your car in the
-   [same shortcut table](https://github.com/Mr-MIBonk/M.I.B._More-Incredible-Bash/wiki/%22hidden-menus%22---key-combinations).
-   Once the MMI has fully started,
-   reconnect your iPhone.
-
-<a id="reboot-and-check"></a>
-
-### Check that it works
-
-Open CarPlay and Apple Maps, then check the map in the Virtual Cockpit. Start a route to check
-the turn arrows and lane guidance. You can also check album art on the media tab and calls on
-the phone tab.
-
-To adjust the map, route guidance or audio, see [CarPlay settings](#mmi-settings).
-
-<a id="uninstall"></a>
-
-### Uninstall
+<details>
+<summary><b>🔄 Uninstall / Rollback to Stock</b></summary>
+<br/>
 
 1. Disconnect your iPhone.
-2. Open `uninstall_MoreIncredibleBash` from the installation archive. Copy its `mod` folder
-   to the top level of the M.I.B. SD card, replacing `custom.sh` and `command.sh`.
-3. Insert the card into **SD1** and run **m.i.b. → Advanced Settings → Run Custom Script**
-   (or **Run individual script**) in the Green Engineering Menu.
-4. Wait for the saving step to finish and for `DONE (uninstall). Reboot the HU.` to appear.
-5. Restart the MMI.
+2. Copy `mod/` from `uninstall_MoreIncredibleBash` (or `uninstall_wireless_MoreIncredibleBash`) to the root of your M.I.B. SD card.
+3. Run **m.i.b. → Advanced Settings → Run Custom Script** in GEM.
+4. Wait for `DONE (uninstall)` and reboot the MMI.
 
-The uninstaller restores the saved system files and removes the files added by this mod.
-M.I.B.'s conflicting `NavActiveIgnore` add-on is removed during installation and is not restored
-by uninstalling. See the [installer details](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#-the-mib-sd-install).
+All backed-up stock files (`.carplay-stock` / `.carplay_wireless_stock`) are restored atomically.
+</details>
 
-<a id="features"></a>
+---
 
-## 🎯 Features
+## ⚙️ CarPlay Settings
 
-<a id="virtual-cockpit-and-hud"></a>
+Available anytime in **Main Menu → Settings → Connection manager → Audi smartphone interface → (push knob right) → CarPlay settings**:
 
-### 🗺️ Maps and directions behind the steering wheel
+| Setting | Options | Takes Effect |
+| :--- | :--- | :--- |
+| **Spatial Audio** | `On` / `Off` *(external amp required)* | Reconnect iPhone |
+| **UpMix** | `Off` / `Normal` / `Intense` *(external amp required)* | Immediately |
+| **Maps on Cluster** | `On` / `Off` | Reconnect iPhone |
+| **Maneuver Cards Position** | `Left` / `Center` / `Right` | Reconnect iPhone |
+| **Route Guidance** | `On` / `Off` | Immediately |
+| **Map Cards during Guidance** | `Hidden` / `Shown` | Immediately |
+| **Guidance Maneuver Preview** | `Always next maneuver` / `Follow road when far` | Immediately |
+| **Console Keys Open CarPlay** | `Off` / `On` (`NAV/MAP`, `MEDIA`, `TEL`, `RADIO`) | Immediately |
 
-- **CarPlay map in the Virtual Cockpit.** See the map even when no route is active.
-  Classic, Sport and expanded map views are supported where available on your cluster.
-  Press **VIEW** to change the layout; use the steering-wheel map zoom roller to zoom in or out.
-- **Turn-by-turn directions.** See 3D turn arrows, roundabout exits, the distance to the next
-  turn and recommended lanes beside the map. The distance bar fills as you approach the turn.
-- **Road names and arrival time.** Long road names scroll. Press **OK** on the left
-  steering-wheel roller to switch between road information and arrival time / time remaining.
-- **Head-up display.** If your car has a HUD, turn arrows, lane guidance and distance also
-  appear on the windshield.
-- **Album art.** The Virtual Cockpit media tab shows the cover of the music playing in CarPlay.
+---
 
-What appears depends on the navigation app and the information it sends. Apps that provide
-route guidance let the car draw its own turn arrows and lane guidance. Other apps may show
-their own directions inside the map instead. Waze does not provide native cluster/HUD guidance
-in the versions examined by this project; do not assume every app supports every feature.
-See [navigation app support](docs/cluster-and-rgi/THIRD_PARTY_NAV_APPS.md).
+## 🛠️ Build, CI & Troubleshooting
 
-The map requests up to **30 fps** for smoother movement. The actual rate depends on the iPhone,
-app and connection; a steady 30 fps on the car has not yet been confirmed.
-[Technical details](docs/altscreen-and-video/MAPS_30FPS_PROFILE.md).
+<details>
+<summary><b>🔧 Building from Source & GitHub Actions CI</b></summary>
+<br/>
 
-<a id="audio-and-upmix"></a>
+- **CI Pipeline (`.github/workflows/build-and-release.yml`)**: runs shell syntax/LF checks, C host unit tests (`test_mainhigh_rtcp`, `test_si_controller`, `test_si_policy`), 63 Rust daemon tests, and JDK 8 HMI builds on every push/PR. Pushing a `v*` tag or running `workflow_dispatch` builds QNX ARMv7 binaries and publishes a GitHub Release with `SHA256SUMS.txt`.
+- **Local build guides:** see [`docs/build-and-deploy/BUILD_SYSTEM.md`](docs/build-and-deploy/BUILD_SYSTEM.md) and [`docs/build-and-deploy/DEPLOY_AND_RELEASE.md`](docs/build-and-deploy/DEPLOY_AND_RELEASE.md).
+</details>
 
-### 🔊 5.1 surround sound and UpMix
+<details>
+<summary><b>📝 Collecting Diagnostic Logs via M.I.B.</b></summary>
+<br/>
 
-These features work with **external amplifiers, including B&O and Bose**:
+1. Copy `mod/` from `logging_MoreIncredibleBash/` to the root of your M.I.B. SD card.
+2. Run **Run Custom Script** in GEM to enable verbose logging.
+3. Reconnect iPhone and reproduce the issue.
+4. Run the logging script again **before rebooting the MMI**, then attach the newest folder in `carplay_logs/` on the SD card.
+</details>
 
-- **Spatial Audio.** Supported Apple Music Spatial Audio / Dolby Atmos tracks play in 5.1,
-  with separate front, centre, rear and bass channels.
-- **UpMix for ordinary music.** Expands stereo music from apps such as Spotify and YouTube Music
-  into surround sound. Vocals stay focused at the front, while instruments and ambience can
-  extend behind you. Choose **Off**, **Normal** or **Intense** in CarPlay settings.
-- **Normal voice audio.** Calls, Siri and navigation prompts keep their normal voice playback.
+---
 
-Cars with the MMI's built-in amplifier keep stereo audio, and the surround options are hidden
-automatically. There is no amplifier type to select during installation.
-
-On supported B&O systems, the **Sound effects** menu also offers a **Surround On/Off** switch
-and **AudioPilot** road-noise compensation. Amplifier sound controls differ between systems;
-B&O's surround bypass does not behave the same way on Bose.
-
-See [audio documentation](docs/audio/README.md) for the audio processing and
-[amplifier comparison](docs/audio/ODIS_AMP_MAPPING.md#external-amplifier-support) for compatibility details.
-
-<a id="calls-and-controls"></a>
-
-### 📞 Calls and everyday controls
-
-- **Calls on the Virtual Cockpit phone tab.** See the caller's name and number, call status,
-  timer, recent calls and favourites. Answer, reject or end calls from the steering wheel;
-  hold, mute, call waiting and keypad dialling are also available. Caller photos are not available.
-- **MMI touchpad navigation.** Swipe to move the selection through CarPlay lists and buttons.
-  Faster swipes move further.
-- **Siri with a short press.** Press the steering-wheel voice button briefly to open Siri
-  while CarPlay is connected. A long press still works.
-- **Console keys open CarPlay.** With **Console Keys Open CarPlay** enabled, a tap on NAV/MAP,
-  MEDIA, TEL or RADIO jumps to the matching CarPlay screen (map, Now Playing, phone, media).
-  Off by default; the keys work as standard otherwise.
-- **Parking sensors beside CarPlay.** The parking sensor display can appear alongside CarPlay
-  instead of covering the whole screen.
-- **Car information for the iPhone.** Sends wheel speed, remaining fuel range, outside temperature
-  and the low-fuel warning for apps that use them.
-- **Improved USB reconnection.** Includes fixes for CarPlay failing to reconnect after the
-  iPhone is unplugged and plugged back in.
-
-<a id="mmi-settings"></a>
-
-### ⚙️ CarPlay settings
-
-You can open these settings at any time, even when CarPlay is disconnected.
-Go to **Main Menu → Settings → Connection manager**, highlight **Audi smartphone interface**,
-push the rotary knob **to the right**, and select **CarPlay settings**.
-
-| Setting | What it does | When it takes effect |
-| --- | --- | --- |
-| **Spatial Audio** — On / Off | Enables 5.1 sound in supported apps. External amplifier required. | Reconnect the iPhone |
-| **UpMix** — Off / Normal / Intense | Sets how much surround sound is added to stereo music. External amplifier required. | Immediately |
-| **Maps on Cluster** — On / Off | Shows or hides the CarPlay map in the Virtual Cockpit. | Reconnect the iPhone |
-| **Maneuver Cards Position** — Left / Center / Right | Places the phone's turn cards and arrival time on the map. | Reconnect the iPhone |
-| **Route Guidance** — On / Off | Shows or hides the car's 3D turn arrows in the Virtual Cockpit and HUD. | Immediately |
-| **Map Cards during Guidance** — Hidden / Shown | Hides the phone's turn cards while the car shows its own guidance, or keeps both visible. | Immediately |
-| **Guidance Maneuver Preview** — Always next maneuver / Follow road when far | Shows the next turn early, or a straight-ahead arrow until you get closer. | Immediately |
-| **Console Keys Open CarPlay** — Off / On | Tap NAV/MAP, MEDIA, TEL or RADIO to open the matching CarPlay screen. | Immediately |
-
-<a id="logging"></a>
-
-## 📝 Troubleshooting and logs
-
-If something goes wrong, include your full MMI software version, iPhone model, iOS version,
-navigation or music app, and the steps that caused the problem. For a wrong turn arrow,
-include what you expected to see and when it happened.
-
-You can collect diagnostic logs with M.I.B.; no terminal connection is needed:
-
-1. Copy the `mod` folder from `logging_MoreIncredibleBash` in this repository to the top level
-   of your M.I.B. SD card, replacing the previous scripts.
-2. Run it from the same Green Engineering Menu option used for installation.
-   This saves the current logs and turns on more detailed logging.
-3. Reconnect the iPhone and reproduce the problem.
-4. Run the logging script again **before restarting the MMI**. Restarting clears the session logs.
-5. Attach the newest numbered folder inside `carplay_logs` on the SD card to your bug report.
-
-For log files, SSH commands and diagnostic details, see
-[log collection](docs/build-and-deploy/DEPLOY_AND_RELEASE.md#collecting-logs) and
-[logging options](docs/build-and-deploy/BUILD_SYSTEM.md#logging-options).
-
-<a id="build"></a>
-<a id="manual-install"></a>
-<a id="repository-layout"></a>
-
-## 🔧 Build from source
-
-To compile your own installation package, start with the [Build System](docs/build-and-deploy/BUILD_SYSTEM.md)
-guide. For package contents and manual installation over SSH, see
-[Deploy and Release](docs/build-and-deploy/DEPLOY_AND_RELEASE.md).
-
-<a id="documentation"></a>
-
-## 📚 Technical documentation
-
-The guides in [`docs/`](docs/README.md) cover implementation, reverse engineering, test results
-and development work. Use the [full topic index](docs/README.md#notes-by-topic) or start here:
+## 📚 Documentation
 
 | Topic | Guide |
-| --- | --- |
-| Surround sound, UpMix and amplifiers | [Audio](docs/audio/README.md) |
-| Turn arrows, lanes, HUD and calls | [Cluster and route guidance](docs/cluster-and-rgi/README.md) |
-| Cluster maps, video and steering-wheel input | [AltScreen and video](docs/altscreen-and-video/README.md) |
-| USB connection and reconnection | [Connect and USB](docs/connect-and-usb/README.md) |
-| Emulators and test tools | [CarPlay laboratory](docs/carplay-lab/README.md) |
-| Building and installing packages | [Build and deploy](docs/build-and-deploy/README.md) |
-| How the components work together | [Architecture](docs/reference/ARCHITECTURE.md) |
+| :--- | :--- |
+| System architecture & known pitfalls | [Architecture](docs/reference/ARCHITECTURE.md) · [Landmines](docs/LANDMINES.md) |
+| Audio, 5.1 Spatial & amplifiers | [Audio](docs/audio/README.md) · [ODIS Amp Mapping](docs/audio/ODIS_AMP_MAPPING.md) |
+| Virtual Cockpit, RGI, HUD & calls | [Cluster & RGI](docs/cluster-and-rgi/README.md) · [Third-party Nav Apps](docs/cluster-and-rgi/THIRD_PARTY_NAV_APPS.md) |
+| AltScreen & 30 fps video pipeline | [AltScreen & Video](docs/altscreen-and-video/README.md) |
+| USB reconnection & diagnostics | [Connect & USB](docs/connect-and-usb/README.md) |
+| Build system & release layout | [Build & Deploy](docs/build-and-deploy/README.md) |
 
-Before changing the code, read [known pitfalls](docs/LANDMINES.md).
+---
 
-<a id="help-wanted"></a>
+## 📄 License & Credits
 
-## 🤝 Help wanted
+Licensed under **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)). Third-party notices are listed in [NOTICE.md](NOTICE.md).
 
-Bug reports, fixes, documentation improvements and test reports from other cars are welcome.
-Please include your MMI software version and sound system, and describe what worked or failed.
-The [log collection steps](#logging) help us investigate problems.
-
-<a id="license"></a>
-
-## 📄 License
-
-GNU General Public License v3.0 or later ([LICENSE](LICENSE)): use, change and share it, also
-commercially, as long as the source of what you distribute stays open under the same license and
-the copyright notices stay in place. Stock firmware files, jars, fonts and other third-party
-material in the repository keep their owners' terms; [NOTICE](NOTICE.md) lists them.
-
-<a id="references"></a>
-
-## 🔗 References
-
-Thanks for the prior work and knowledge that helped figure this out:
-
-- [EthanArbuckle/iPhone18-3_26.1_23B85_Restore](https://github.com/EthanArbuckle/iPhone18-3_26.1_23B85_Restore)
-- [adi961/mib2-android-auto-vc](https://github.com/adi961/mib2-android-auto-vc)
-- [OneB1t/VcMOSTRenderMqb](https://github.com/OneB1t/VcMOSTRenderMqb)
-- [@fifthBro](https://t.me/fifthBro)
-- [xPaiiN](https://github.com/xPaiiN) for telephony magic
-- [Matze89x](https://github.com/Matze89x) for actively testing experimental stuff
-- [chefranov](https://github.com/chefranov) for OPS background swap
-- thx to every contributor
-- and everyone who reported their bugs
+Built on the work of [**luka-dev/mib2q-carplay-rgi**](https://github.com/luka-dev/mib2q-carplay-rgi) and the MIB2/MHI2Q community:
+[EthanArbuckle](https://github.com/EthanArbuckle/iPhone18-3_26.1_23B85_Restore) · [adi961](https://github.com/adi961/mib2-android-auto-vc) · [OneB1t](https://github.com/OneB1t/VcMOSTRenderMqb) · [@fifthBro](https://t.me/fifthBro) · [xPaiiN](https://github.com/xPaiiN) · [Matze89x](https://github.com/Matze89x) · [chefranov](https://github.com/chefranov) · and every contributor & tester.
