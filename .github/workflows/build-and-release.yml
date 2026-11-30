@@ -216,6 +216,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
             TAG="${{ inputs.release_tag }}"
           fi
+          TAG="${TAG//\//-}"
           cp build/install_unprotected.zip "dist/mib2q-carplay-clean-${TAG}.zip"
           (cd build/install_unprotected && zip -qr "../../dist/mib2q-carplay-uninstall-${TAG}.zip" uninstall_MoreIncredibleBash)
           if [ -f build/auto-out/luka-wireless-p5092-auto.zip ]; then
