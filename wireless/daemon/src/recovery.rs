@@ -11,7 +11,12 @@ enum Stage {
     Draining,
     Blocked,
     AwaitPeer,
+    AwaitRfcomm,
 }
+
+const RFCOMM_MAX_ATTEMPTS: u32 = 8;
+const RFCOMM_BASE_BACKOFF_MS: u64 = 1000;
+const RFCOMM_MAX_BACKOFF_MS: u64 = 30000;
 
 pub struct Recovery {
     generation: Option<u32>,
@@ -19,6 +24,8 @@ pub struct Recovery {
     stage: Stage,
     due: u64,
     probing: bool,
+    rfcomm_peer: Option<String>,
+    rfcomm_attempts: u32,
 }
 impl Default for Recovery {
     fn default() -> Self {
@@ -28,6 +35,8 @@ impl Default for Recovery {
             stage: Stage::Dormant,
             due: 0,
             probing: false,
+            rfcomm_peer: None,
+            rfcomm_attempts: 0,
         }
     }
 }
@@ -107,6 +116,50 @@ impl Recovery {
             self.probing = false;
         }
     }
+    /// Cold-boot with an already-connected BT peer before any RFCOMM handshake.
+    pub fn seed_existing_peer(&mut self, peer: String, now: u64) {
+        if peer.is_empty() || matches!(self.stage, Stage::Streaming | Stage::Starting | Stage::AwaitingMedia) {
+            return;
+        }
+        self.rfcomm_peer = Some(peer);
+        self.rfcomm_attempts = 0;
+        self.stage = Stage::AwaitRfcomm;
+        self.due = now.saturating_add(RFCOMM_BASE_BACKOFF_MS);
+        self.probing = false;
+    }
+    /// RFCOMM bootstrap link dropped; schedule bounded reconnect unless media is still active.
+    pub fn rfcomm_lost(&mut self, generation: u32, peer: String, now: u64) -> bool {
+        if self.generation != Some(generation) || peer.is_empty() {
+            return false;
+        }
+        if matches!(self.stage, Stage::Streaming | Stage::Draining) {
+            return false; // Active IP media owns the session until native teardown.
+        }
+        self.generation = None;
+        self.template = None;
+        self.rfcomm_peer = Some(peer);
+        self.rfcomm_attempts = 0;
+        self.stage = Stage::AwaitRfcomm;
+        self.due = now.saturating_add(RFCOMM_BASE_BACKOFF_MS);
+        self.probing = false;
+        true
+    }
+    /// Returns the peer identifier when a bounded RFCOMM reconnect attempt is due.
+    pub fn rfcomm_reconnect_due(&mut self, now: u64) -> Option<String> {
+        if self.stage != Stage::AwaitRfcomm || now < self.due {
+            return None;
+        }
+        if self.rfcomm_attempts >= RFCOMM_MAX_ATTEMPTS {
+            self.stage = Stage::Dormant;
+            return None;
+        }
+        let peer = self.rfcomm_peer.clone()?;
+        let shift = self.rfcomm_attempts.min(5);
+        let delay = (RFCOMM_BASE_BACKOFF_MS << shift).min(RFCOMM_MAX_BACKOFF_MS);
+        self.rfcomm_attempts += 1;
+        self.due = now.saturating_add(delay);
+        Some(peer)
+    }
 }
 
 #[cfg(test)]
@@ -165,5 +218,36 @@ mod tests {
         assert_eq!(r.probe_due(999999, true), None);
         r.observe(1, ReceiverPhase::Ended, 1000);
         assert_eq!(r.probe_due(2000, true), Some(1));
+    }
+    #[test]
+    fn cold_boot_existing_bt_peer_and_rfcomm_gap_backoff() {
+        let mut r = Recovery::default();
+        r.seed_existing_peer("bt:aa:bb:cc:dd:ee:ff".to_string(), 100);
+        assert_eq!(r.rfcomm_reconnect_due(1099), None);
+        assert_eq!(
+            r.rfcomm_reconnect_due(1100),
+            Some("bt:aa:bb:cc:dd:ee:ff".to_string())
+        );
+        // Backoff advances by 1000ms after attempt 0.
+        assert_eq!(r.rfcomm_reconnect_due(2099), None);
+        assert_eq!(
+            r.rfcomm_reconnect_due(2100),
+            Some("bt:aa:bb:cc:dd:ee:ff".to_string())
+        );
+        // New RFCOMM generation clears AwaitRfcomm cleanly.
+        r.reset(Some(9));
+        assert_eq!(r.rfcomm_reconnect_due(999999), None);
+        assert!(r.offer(9, vec![42]));
+        r.started(9, true, 3000);
+        r.observe(9, ReceiverPhase::Streaming, 3100);
+        // While streaming IP media, RFCOMM drop does not disrupt the session.
+        assert!(!r.rfcomm_lost(9, "bt:aa:bb:cc:dd:ee:ff".to_string(), 3200));
+        // After media ends, RFCOMM loss schedules bounded recovery.
+        r.observe(9, ReceiverPhase::Ended, 4000);
+        assert!(r.rfcomm_lost(9, "bt:aa:bb:cc:dd:ee:ff".to_string(), 4100));
+        assert_eq!(
+            r.rfcomm_reconnect_due(5100),
+            Some("bt:aa:bb:cc:dd:ee:ff".to_string())
+        );
     }
 }

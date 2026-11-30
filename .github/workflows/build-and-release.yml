@@ -1,0 +1,261 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main, feat/wireless_carplay]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. v1.0.0). Leave empty to only build artifacts without publishing a GitHub Release."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit Tests & Java Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (for target 1.4 HMI patch)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Check shell scripts (syntax & LF)
+        run: |
+          set -euo pipefail
+          for f in \
+            install_MoreIncredibleBash/mod/custom.sh \
+            uninstall_MoreIncredibleBash/mod/custom.sh \
+            wireless/integration/wireless_wifi_sync.sh \
+            wireless/integration/wireless_dio_supervisor.sh \
+            wireless/integration/wireless_si_runtime.sh; do
+            sh -n "$f"
+            ! grep -q $'\r' "$f"
+          done
+          for f in \
+            scripts/build_hook.sh \
+            scripts/build_hook_common.sh \
+            scripts/build_java.sh \
+            scripts/build_renderers.sh \
+            scripts/prepare_install.sh \
+            scripts/build_wireless_auto_installer.sh; do
+            bash -n "$f"
+            ! grep -q $'\r' "$f"
+          done
+
+      - name: Run C host unit tests (RTCP + SI controller & policy)
+        run: |
+          set -euo pipefail
+          gcc -O2 -Wall -Wextra -Ihook/wireless \
+            hook/wireless/test_mainhigh_rtcp.c hook/wireless/mainhigh_rtcp.c \
+            -lpthread -o /tmp/test_rtcp
+          /tmp/test_rtcp
+
+          gcc -O2 -Wall -Wno-misleading-indentation -Iwireless/si \
+            wireless/si/test_si_controller.c wireless/si/si_controller.c \
+            wireless/si/si_wire.c wireless/si/si_envv.c \
+            -lpthread -o /tmp/test_si_ctrl
+          /tmp/test_si_ctrl
+
+          gcc -O2 -Wall -Wno-misleading-indentation -Iwireless/si \
+            wireless/si/test_si_policy.c wireless/si/si_controller.c \
+            -lpthread -o /tmp/test_si_pol
+          /tmp/test_si_pol
+
+      - name: Run Rust daemon tests
+        working-directory: wireless/daemon
+        run: cargo test --locked
+
+      - name: Build Java patches (US/EU/JP + CN)
+        env:
+          JAVA8_HOME: ${{ env.JAVA_HOME }}
+          LC_ALL: C.UTF-8
+          LANG: C.UTF-8
+        run: |
+          ./scripts/build_java.sh
+          ls -lh build/carplay_hook.jar build/carplay_hook_cn.jar
+
+      - name: Validate network & audio model metadata
+        run: |
+          python3 scripts/network_patcher.py status
+          python3 scripts/check_model_settings.py deploy/smartphone_integrator/carplay_startup.sh models/*/settings.json
+
+  build-and-release:
+    name: Build QNX Artifacts & Publish Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TOOLCHAIN_IMAGE: ${{ vars.QNX_TOOLCHAIN_IMAGE || format('ghcr.io/{0}/qnx65-armv7-toolchain:8.5-rust', github.repository_owner) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull QNX ARMv7 toolchain image
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER=$(printf '%s' "$TOOLCHAIN_IMAGE" | tr '[:upper:]' '[:lower:]')
+          echo "Pulling $IMAGE_LOWER ..."
+          docker pull "$IMAGE_LOWER"
+          docker tag "$IMAGE_LOWER" qnx65-armv7-toolchain:latest
+          docker tag "$IMAGE_LOWER" qnx65-armv7-toolchain:8.5
+          docker tag "$IMAGE_LOWER" qnx65-armv7-toolchain:8.5-rust
+
+      - name: Build Java jars, QNX renderers, and base CarPlay hook
+        env:
+          JAVA8_HOME: ${{ env.JAVA_HOME }}
+          LC_ALL: C.UTF-8
+          LANG: C.UTF-8
+          QNX_TOOLCHAIN_VARIANT: "8.5"
+        run: |
+          set -euo pipefail
+          ./scripts/build_java.sh
+          ./scripts/build_renderers.sh
+          ./scripts/build_hook.sh
+          SKIP_BUILD=1 ./scripts/prepare_install.sh build/unprotected
+
+      - name: Build wireless daemon & wireless-kit (QNX ARMv7)
+        run: |
+          set -euo pipefail
+          mkdir -p build/release build/auto-out/wireless-kit/bin build/auto-out/wireless-kit/hooks build/auto-out/wireless-kit/scripts
+          cp -R build/install_unprotected/install_MoreIncredibleBash build/auto-out/
+          cp -R build/install_unprotected/uninstall_MoreIncredibleBash build/auto-out/
+          cp wireless/integration/wireless_dio_supervisor.sh wireless/integration/wireless_si_runtime.sh wireless/integration/wireless_wifi_sync.sh build/auto-out/wireless-kit/scripts/
+
+          HAS_DEPS=$(docker run --rm qnx65-armv7-toolchain:8.5-rust bash -c '[ -f /opt/wireless-deps/libwireless_pairing.a ] && [ -f /opt/wireless-deps/libopus.a ] && [ -f /opt/wireless-deps/btstack.p5092 ] && echo yes || echo no')
+          echo "Wireless deps in toolchain image: $HAS_DEPS"
+
+          docker run --rm -v "$PWD:/src" qnx65-armv7-toolchain:8.5-rust bash -c '
+            set -euo pipefail
+            export PATH=/usr/bin:/bin:/opt/cargo/bin:/opt/qnx650/host/linux/x86/usr/bin
+            CC=arm-unknown-nto-qnx650eabi-gcc
+            command -v "$CC" >/dev/null 2>&1 || CC=arm-unknown-nto-qnx6.5.0eabi-gcc
+
+            # 1. Rust wireless daemon (QNX ARMv7 via /opt/rust/qnx-cargo)
+            cp -R /src/wireless /tmp/wbuild
+            cd /tmp/wbuild/daemon
+            if [ -x /opt/rust/qnx-cargo ]; then
+              /opt/rust/qnx-cargo build --locked --bin mhi2q-wireless-daemon
+              cp target/armv7-unknown-nto-qnx650/release/mhi2q-wireless-daemon /src/build/release/
+              cp target/armv7-unknown-nto-qnx650/release/mhi2q-wireless-daemon /src/build/auto-out/wireless-kit/hooks/
+              echo "Built QNX ARMv7 mhi2q-wireless-daemon"
+            else
+              echo "WARN: /opt/rust/qnx-cargo not found in toolchain image"
+            fi
+
+            # 2. C wireless helpers & receiver bridge (QNX ARMv7)
+            cd /tmp
+            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/dio_owner_exec.c -lsocket -o /tmp/dio_owner_exec
+            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/wireless_dio_supervisor.c -lsocket -o /tmp/wireless_dio_supervisor
+            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/wireless_runtime.c -lsocket -o /tmp/wireless_runtime
+            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/mdns_probe.c -lsocket -o /tmp/mhi2q_mdns_probe
+            $CC -O2 -Wall -I/src/wireless/si /src/wireless/si/si_control_client.c /src/wireless/si/si_wire.c -lsocket -o /tmp/si_control_client
+            $CC -O2 -fPIC -shared -DRECEIVER_STOCK210=1 -I/src/wireless/receiver_bridge \
+              /src/wireless/receiver_bridge/bridge.c /src/wireless/receiver_bridge/now_playing.c \
+              /src/wireless/receiver_bridge/si_state.c /src/wireless/receiver_bridge/si_transport.c \
+              /src/wireless/receiver_bridge/si_location.c -lsocket \
+              -o /tmp/libdio_receiver_bridge.stock210.so
+            cp /tmp/dio_owner_exec /tmp/wireless_dio_supervisor /tmp/wireless_runtime \
+               /tmp/mhi2q_mdns_probe /tmp/si_control_client /tmp/libdio_receiver_bridge.stock210.so \
+               /src/build/auto-out/wireless-kit/hooks/
+
+            # 3. Stage prebuilt proprietary wireless SDK deps if present in image
+            if [ -f /opt/wireless-deps/libwireless_pairing.a ]; then
+              mkdir -p /src/build/wireless-sdk /src/build/wireless-codecs/opus-qnx/.libs /src/build/wireless-codecs/opus-1.5.2
+              cp /opt/wireless-deps/libwireless_pairing.a /src/build/wireless-sdk/
+              cp /opt/wireless-deps/libopus.a /src/build/wireless-codecs/opus-qnx/.libs/
+              cp -R /opt/wireless-deps/opus-include /src/build/wireless-codecs/opus-1.5.2/include
+              cp /opt/wireless-deps/btstack.p5092 /src/build/auto-out/wireless-kit/bin/btstack
+            fi
+          '
+
+          if [ "$HAS_DEPS" = "yes" ] && [ -f build/auto-out/wireless-kit/hooks/mhi2q-wireless-daemon ]; then
+            QNX_TOOLCHAIN_VARIANT=8.5 PREBUILT_WIRELESS_DEPS=1 bash scripts/build_hook_wireless.sh
+            cp build/wireless/libcarplay_hook.so build/auto-out/wireless-kit/hooks/libcarplay_wireless_stock210.so
+            cp build/wireless/libcarplay_apac.so build/auto-out/wireless-kit/hooks/libcarplay_wireless_apac.so
+            OUT="$PWD/build/auto-out" bash scripts/build_wireless_auto_installer.sh
+          fi
+
+      - name: Package release assets & SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          TAG="${TAG//\//-}"
+          cp build/install_unprotected.zip "dist/mib2q-carplay-clean-${TAG}.zip"
+          (cd build/install_unprotected && zip -qr "../../dist/mib2q-carplay-uninstall-${TAG}.zip" uninstall_MoreIncredibleBash)
+          if [ -f build/auto-out/luka-wireless-p5092-auto.zip ]; then
+            cp build/auto-out/luka-wireless-p5092-auto.zip "dist/mib2q-wireless-p5092-auto-${TAG}.zip"
+          fi
+          if [ -f build/release/mhi2q-wireless-daemon ]; then
+            cp build/release/mhi2q-wireless-daemon "dist/mhi2q-wireless-daemon-${TAG}"
+          fi
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mib2q-carplay-release-assets
+          path: dist/*
+          retention-days: 30
+
+      - name: Determine release tag
+        id: rel
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            echo "tag=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        if: steps.rel.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: "MIB2Q CarPlay ${{ steps.rel.outputs.tag }}"
+          prerelease: ${{ inputs.prerelease || contains(steps.rel.outputs.tag, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/*
