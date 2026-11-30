@@ -203,7 +203,7 @@ jobs:
           '
 
           if [ "$HAS_DEPS" = "yes" ] && [ -f build/auto-out/wireless-kit/hooks/mhi2q-wireless-daemon ]; then
-            QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_hook_wireless.sh
+            QNX_TOOLCHAIN_VARIANT=8.5 bash scripts/build_hook_wireless.sh
             cp build/wireless/libcarplay_hook.so build/auto-out/wireless-kit/hooks/libcarplay_wireless_stock210.so
             cp build/wireless/libcarplay_apac.so build/auto-out/wireless-kit/hooks/libcarplay_wireless_apac.so
             OUT="$PWD/build/auto-out" bash scripts/build_wireless_auto_installer.sh
