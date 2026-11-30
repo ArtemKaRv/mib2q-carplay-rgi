@@ -29,7 +29,7 @@ else
   # -lOmxCore is the expected OMX IL core name — CONFIRM on-unit if the link fails.
   CC   = /usr/qnx650/host/qnx6/x86/usr/bin/ntoarmv7-gcc
   # PRISM waiting artwork only; first decoded picture takes over directly.
-  SINK = sink_omx_qnx.c screen_egl_present.c $(COMMON_INC)/cluster_surface.c loader/prism.c
+  SINK = sink_omx_qnx.c screen_egl_present.c $(COMMON_INC)/cluster_surface.c
   CFLAGS = -O2 -std=gnu99 -Wall -D__QNX__ -DPLATFORM_QNX -fdata-sections -ffunction-sections -I$(OMX_INC) -I$(COMMON_INC)
   LDFLAGS = -Wl,--gc-sections -lscreen -lOmxCore -lEGL -lGLESv2 -lsocket -lm
   BUILD_TEST = 0
@@ -46,7 +46,7 @@ endif
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(TARGET): $(SRC) pipeline_timing.h sink.h loader/prism_baked.h loader/prism.h loader/prism_waiting.h loader/prism_transition.h loader/loader_layout.h | $(BUILD_DIR)
+$(TARGET): $(SRC) pipeline_timing.h sink.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SRC) -o $@ $(LDFLAGS)
 
 $(TESTBIN): test_feed.c frame_io.c | $(BUILD_DIR)
