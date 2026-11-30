@@ -164,15 +164,16 @@ jobs:
             CC=arm-unknown-nto-qnx650eabi-gcc
             command -v "$CC" >/dev/null 2>&1 || CC=arm-unknown-nto-qnx6.5.0eabi-gcc
 
-            # 1. Rust wireless daemon (QNX ARMv7)
+            # 1. Rust wireless daemon (QNX ARMv7 via /opt/rust/qnx-cargo)
             cp -R /src/wireless /tmp/wbuild
             cd /tmp/wbuild/daemon
-            if cargo build --release --target armv7-unknown-nto-qnx650eabi 2>/dev/null; then
-              cp target/armv7-unknown-nto-qnx650eabi/release/mhi2q-wireless-daemon /src/build/release/
-              cp target/armv7-unknown-nto-qnx650eabi/release/mhi2q-wireless-daemon /src/build/auto-out/wireless-kit/hooks/
+            if [ -x /opt/rust/qnx-cargo ]; then
+              /opt/rust/qnx-cargo build --locked --bin mhi2q-wireless-daemon
+              cp target/armv7-unknown-nto-qnx650/release/mhi2q-wireless-daemon /src/build/release/
+              cp target/armv7-unknown-nto-qnx650/release/mhi2q-wireless-daemon /src/build/auto-out/wireless-kit/hooks/
               echo "Built QNX ARMv7 mhi2q-wireless-daemon"
             else
-              echo "WARN: QNX Rust target not configured in toolchain image"
+              echo "WARN: /opt/rust/qnx-cargo not found in toolchain image"
             fi
 
             # 2. C wireless helpers & receiver bridge (QNX ARMv7)
