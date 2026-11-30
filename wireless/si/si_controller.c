@@ -1,13 +1,19 @@
 #include "si_controller.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 struct phone {
     char key[SI_PHONE_KEY_SIZE], name[SI_PHONE_NAME_SIZE];
     uint32_t id, daemon, link, session, child;
     uint32_t state_sequence;
     int present, removing, media_cancelled;
+    int refused, refused_persist;
     uint64_t seen_ms;
 };
 struct transaction {
@@ -20,6 +26,8 @@ static struct {
     uint64_t epoch, serial;
     uint32_t generation, active, wired_pending, wired_app, daemon_epoch;
     struct si_native_ops ops;
+    struct si_transport_policy policy;
+    char preferred_key[SI_PHONE_KEY_SIZE];
     struct phone phones[SI_CONTROL_PHONES];
     struct transaction requests[SI_CONTROL_REQUESTS];
     struct { uint32_t epoch, high; } daemons[8];
@@ -58,6 +66,10 @@ void si_control_init(uint64_t epoch, const struct si_native_ops *ops) {
     pthread_mutex_lock(&lock);
     memset(&control,0,sizeof(control)); control.epoch=epoch;
     control.ops=*ops; control.native.app=-1;
+    control.policy.usb_allowed=1;
+    control.policy.wireless_allowed=1;
+    control.policy.auto_connect=1;
+    control.policy.call_active=0;
     pthread_mutex_unlock(&lock);
 }
 
@@ -248,13 +260,18 @@ void si_control_execute(unsigned slot, void *ctx) {
     if (result==SI_OK && p && r.operation!=SI_UPSERT_PHONE) p->seen_ms=now_ms();
     uint32_t id=p?p->id:0;
     if (result==SI_OK && r.operation==SI_ACTIVATE) {
-        if (!p->present || p->removing || control.wired_pending) result=SI_UNAVAILABLE;
+        if (!control.policy.wireless_allowed || p->refused) result=SI_DENIED;
+        else if (!p->present || p->removing || control.wired_pending) result=SI_UNAVAILABLE;
+        else if (control.policy.call_active && control.active && control.active!=id) result=SI_BUSY;
         else if (control.native.app!=-1 && control.native.device!=id) result=SI_BUSY;
         else if (control.active==id && p->session) {
             if (r.session_generation && r.session_generation!=p->session) result=SI_STALE;
         } else if (r.session_generation) result=SI_STALE;
         else if (control.generation==UINT32_MAX) result=SI_UNAVAILABLE;
-        else { p->session=++control.generation; p->media_cancelled=0; control.active=id; }
+        else {
+            p->session=++control.generation; p->media_cancelled=0; control.active=id;
+            memcpy(control.preferred_key,p->key,sizeof(control.preferred_key));
+        }
     }
     if (result==SI_OK && p && (r.operation==SI_CANCEL || r.operation==SI_REMOVE_PHONE || r.operation==SI_DETACH_PEER) &&
         r.session_generation!=p->session) result=SI_STALE;
@@ -313,7 +330,10 @@ int si_control_before_connect(void *ctx, uint32_t device, uint32_t app) {
     si_control_tick(ctx);
     pthread_mutex_lock(&lock);
     uint32_t current=control.active;
-    int preempt=current && current!=device && !phone_by_id(device);
+    /* Disallowed USB transport (charging-only cable) or active call must not
+     * preempt an active wireless owner. */
+    int preempt=control.policy.usb_allowed && !control.policy.call_active &&
+                current && current!=device && !phone_by_id(device);
     if (preempt && !control.wired_pending) { control.wired_pending=device; control.wired_app=app; }
     pthread_mutex_unlock(&lock);
     if (preempt) (void)control.ops.cancel(ctx,current);
@@ -336,4 +356,82 @@ void si_control_child_started(uint32_t session, uint32_t pid) {
 uint32_t si_control_owner_pid(void) {
     pthread_mutex_lock(&lock); struct phone *p=phone_by_id(control.active);
     uint32_t pid=p?p->child:0; pthread_mutex_unlock(&lock); return pid;
+}
+void si_control_set_policy(const struct si_transport_policy *policy) {
+    if (!policy) return;
+    pthread_mutex_lock(&lock);
+    control.policy.usb_allowed=policy->usb_allowed?1:0;
+    control.policy.wireless_allowed=policy->wireless_allowed?1:0;
+    control.policy.auto_connect=policy->auto_connect?1:0;
+    control.policy.call_active=policy->call_active?1:0;
+    pthread_mutex_unlock(&lock);
+}
+void si_control_get_policy(struct si_transport_policy *out) {
+    if (!out) return;
+    pthread_mutex_lock(&lock); *out=control.policy; pthread_mutex_unlock(&lock);
+}
+void si_control_record_refusal(const char *phone_key, int persistent) {
+    if (!phone_key || !*phone_key) return;
+    pthread_mutex_lock(&lock);
+    struct phone *p=phone_by_key(phone_key);
+    if (!p) {
+        for (unsigned i=0;i<SI_CONTROL_PHONES;++i) {
+            if (!control.phones[i].key[0]) {
+                p=&control.phones[i];
+                strncpy(p->key,phone_key,SI_PHONE_KEY_SIZE-1);
+                p->key[SI_PHONE_KEY_SIZE-1]='\0';
+                break;
+            }
+        }
+    }
+    if (p) { p->refused=1; p->refused_persist=persistent?1:0; }
+    pthread_mutex_unlock(&lock);
+}
+void si_control_clear_refusal(const char *phone_key) {
+    if (!phone_key || !*phone_key) return;
+    pthread_mutex_lock(&lock);
+    struct phone *p=phone_by_key(phone_key);
+    if (p) { p->refused=0; p->refused_persist=0; }
+    pthread_mutex_unlock(&lock);
+}
+int si_control_is_refused(const char *phone_key) {
+    if (!phone_key || !*phone_key) return 0;
+    pthread_mutex_lock(&lock);
+    struct phone *p=phone_by_key(phone_key);
+    int yes=p?p->refused:0;
+    pthread_mutex_unlock(&lock);
+    return yes;
+}
+int si_control_preferred_phone(char out[SI_PHONE_KEY_SIZE]) {
+    if (!out) return 0;
+    pthread_mutex_lock(&lock);
+    int has=control.preferred_key[0]!='\0';
+    if (has) memcpy(out,control.preferred_key,SI_PHONE_KEY_SIZE);
+    else out[0]='\0';
+    pthread_mutex_unlock(&lock);
+    return has;
+}
+int si_control_reap_orphan_dio(const char *lock_path) {
+    const char *path=lock_path;
+    if (!path || !*path) path=getenv("MHI2Q_DIO_OWNER_LOCK");
+    if (!path || !*path) path="/mnt/persist/.mhi2q_dio_owner.lock";
+    int fd=open(path,O_RDWR);
+    if (fd<0) return errno==ENOENT?0:-1;
+    struct flock held; memset(&held,0,sizeof(held));
+    held.l_type=F_WRLCK; held.l_whence=SEEK_SET;
+    if (fcntl(fd,F_GETLK,&held)!=0) { close(fd); return -1; }
+    if (held.l_type==F_UNLCK || held.l_pid<=1) { close(fd); return 0; }
+    uint32_t owner=si_control_owner_pid();
+    if ((uint32_t)held.l_pid==owner || held.l_pid==getpid()) { close(fd); return 0; }
+    pid_t orphan=held.l_pid;
+    (void)kill(orphan,SIGTERM);
+    for (unsigned i=0;i<20;++i) {
+        struct timespec ts={0,50000000L}; /* 50 ms */
+        nanosleep(&ts,NULL);
+        memset(&held,0,sizeof(held));
+        held.l_type=F_WRLCK; held.l_whence=SEEK_SET;
+        if (fcntl(fd,F_GETLK,&held)==0 && held.l_type==F_UNLCK) { close(fd); return 1; }
+    }
+    close(fd);
+    return -1;
 }

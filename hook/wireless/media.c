@@ -4,8 +4,10 @@
 #include "media.h"
 #include "stock210_abi.h"
 #include "audio_stream.h"
+#include "mainhigh_rtcp.h"
 #include "../audio/buffered_wireless.h"
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #include <limits.h>
 
@@ -28,6 +30,8 @@ struct media_stream {
     uint8_t read_key[32], write_key[32];
     uint16_t send_sequence;
     int sequence_set;
+    uint16_t peer_control_port;
+    cp_rtcp_endpoint *rtcp;
 };
 struct media_session {
     void *owner, *session;
@@ -289,6 +293,10 @@ int cp_media_prepare(void *owner,void *session,void *request,cp_pair_connection 
         }
         memset(s,0,sizeof(*s));s->wire_type=type;s->type=type==102?100:type;
         s->id=id;s->active=1;s->audio_format=format;
+        if(type==102){
+            int64_t cport=number(desc,"controlPort",NULL);
+            if(cport>0 && cport<=65535)s->peer_control_port=(uint16_t)cport;
+        }
         err=derive_stream(pair,s);if(err)goto exit;
         if(media_generation==UINT64_MAX){err=kStateErr;goto exit;}
         s->generation=++media_generation;
@@ -307,6 +315,12 @@ exit:
     if(err)LOG_WARN(LOG_MODULE,"SETUP crypto rejected status=%d%s",err,ap_status(err));
     return err;
 }
+static int rtcp_deliver_retrans(void *user_ctx,uint16_t seq,uint32_t rtp_ts,
+                                const uint8_t *au,size_t au_len)
+{
+    (void)seq;
+    return cp_wireless_audio_receive(user_ctx,rtp_ts,au,au_len);
+}
 void cp_media_setup_response(hook_setup_ctx_t *setup)
 {
     struct media_session *m;
@@ -322,6 +336,18 @@ void cp_media_setup_response(hook_setup_ctx_t *setup)
             if(slot>=0 && m->streams[slot].active) {
                 set_number(desc,"streamConnectionID",(int64_t)m->streams[slot].id);
                 set_number(desc,"type",m->streams[slot].wire_type);
+                if(m->streams[slot].wire_type==102 && !m->streams[slot].rtcp){
+                    uint16_t local_port=0;
+                    void *jitter=(uint8_t *)setup->session+S_MAIN+32;
+                    cp_audio_geometry geom;
+                    uint32_t rate=(cp_audio_geometry_for(m->streams[slot].audio_format,&geom)==0)?geom.rate:48000u;
+                    m->streams[slot].rtcp=cp_rtcp_endpoint_start(
+                        m->streams[slot].generation, m->streams[slot].read_key,
+                        m->streams[slot].peer_control_port, rate,
+                        rtcp_deliver_retrans, jitter, &local_port);
+                    if(m->streams[slot].rtcp && local_port)
+                        set_number(desc,"controlPort",(int64_t)local_port);
+                }
             }
         }
     }
@@ -345,7 +371,8 @@ void cp_media_teardown_request(void *session,void *request,int reason)
 }
 void cp_media_teardown(void *session,void *request,int reason)
 {
-    unsigned i;
+    unsigned i, n_stop=0;
+    cp_rtcp_endpoint *to_stop[STREAMS];
     (void)reason;
     struct media_ticket ticket=media_capture(session,0);
     if(!ticket.session)return;
@@ -356,20 +383,30 @@ void cp_media_teardown(void *session,void *request,int reason)
             int stopped=!request;
             if(request){void *a=stream_array(request);long j,n=a?cf.count(a):0;
                 for(j=0;j<n;++j)if(number(cf.at(a,j),"type",NULL)==m->streams[i].type)stopped=1;}
-            if(stopped && (!request || m->streams[i].generation==ticket.streams[i]))
+            if(stopped && (!request || m->streams[i].generation==ticket.streams[i])){
+                if(m->streams[i].rtcp)to_stop[n_stop++]=m->streams[i].rtcp;
                 erase(&m->streams[i],sizeof(m->streams[i]));
+            }
         }
         if(!request){m->retired=1;erase(m->event_read,32);erase(m->event_write,32);}
     }
     media_mutation_unlock();
+    for(i=0;i<n_stop;++i)cp_rtcp_endpoint_stop(to_stop[i]);
 }
 void cp_media_forget(void *owner)
 {
+    unsigned i, n_stop=0;
+    cp_rtcp_endpoint *to_stop[STREAMS];
     struct media_ticket ticket=media_capture(owner,1);
     if(!ticket.session)return;
     media_mutation_lock();
-    if(media_matches(ticket))erase(ticket.session,sizeof(*ticket.session));
+    if(media_matches(ticket)){
+        for(i=0;i<STREAMS;++i)
+            if(ticket.session->streams[i].rtcp)to_stop[n_stop++]=ticket.session->streams[i].rtcp;
+        erase(ticket.session,sizeof(*ticket.session));
+    }
     media_mutation_unlock();
+    for(i=0;i<n_stop;++i)cp_rtcp_endpoint_stop(to_stop[i]);
 }
 
 /* Events share stock HTTP message machinery but have their own transport. */
@@ -617,8 +654,18 @@ HOOK_EXPORT int SocketRecvFrom(int fd,void *buffer,size_t capacity,size_t *lengt
             /* Modern iOS (OS build >13A1): timestamp+SSRC are the AAD. */
             err=cp_pair_open(s->read_key,packet+n-8,packet+4,8,packet+12,n-36,packet+n-24,packet+12);
             if(!err && compressed) {
+                uint16_t seq=(uint16_t)(((uint16_t)packet[2]<<8)|packet[3]);
                 uint32_t stamp=((uint32_t)packet[4]<<24)|((uint32_t)packet[5]<<16)|
                                ((uint32_t)packet[6]<<8)|packet[7];
+                if(s->rtcp){
+                    if(from && from_len && *from_len>=sizeof(struct sockaddr_in))
+                        cp_rtcp_endpoint_set_peer(s->rtcp,(const struct sockaddr *)from,(socklen_t)*from_len);
+                    if(!cp_rtcp_endpoint_on_rtp(s->rtcp,seq,0)){
+                        if(length)*length=0;
+                        pthread_mutex_unlock(&media_rx_lock);
+                        return 0;
+                    }
+                }
                 err=cp_wireless_audio_receive((uint8_t *)ctx+32,stamp,packet+12,n-36);
             }
             if(!err)*length=n-24;

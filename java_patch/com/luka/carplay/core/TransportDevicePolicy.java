@@ -15,8 +15,36 @@ public final class TransportDevicePolicy {
     private static final int WLAN = 2;
     private static final int REMEMBER_CHOICE = 3200034;
     private static final Hashtable transports = new Hashtable();
+    private static final Hashtable refusals = new Hashtable();
+    private static boolean usbAllowed = true;
+    private static boolean wirelessAllowed = true;
 
     private TransportDevicePolicy() { }
+
+    public static synchronized void setTransportPolicy(boolean allowUsb, boolean allowWireless) {
+        usbAllowed = allowUsb;
+        wirelessAllowed = allowWireless;
+    }
+
+    public static synchronized boolean isTransportAllowed(int connectionType) {
+        if (connectionType == USB) return usbAllowed;
+        if (connectionType == WLAN) return wirelessAllowed;
+        return true;
+    }
+
+    public static synchronized void recordRefusal(String address) {
+        if (address != null && address.length() > 0 && refusals.size() < 100) {
+            refusals.put(address, Boolean.TRUE);
+        }
+    }
+
+    public static synchronized void clearRefusal(String address) {
+        if (address != null) refusals.remove(address);
+    }
+
+    public static synchronized boolean isRefused(String address) {
+        return address != null && refusals.containsKey(address);
+    }
 
     /** Never mutate the DSI object shared with other native/HMI listeners. */
     public static synchronized Device presentation(Device source) {
