@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-OUT=/out
+OUT="${OUT:-/out}"
 INST="$OUT/install_wireless_MoreIncredibleBash/mod"
 UNINST="$OUT/uninstall_wireless_MoreIncredibleBash/mod"
 
