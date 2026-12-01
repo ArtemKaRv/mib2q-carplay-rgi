@@ -166,7 +166,7 @@ size_t cp_rtcp_build_nack(uint16_t first_seq, uint16_t count, uint8_t out[8])
 {
     if (!out || !count) return 0;
     out[0] = 0x80;
-    out[1] = (uint8_t)(0x80 | (CP_RTCP_PT_RETRANS_RQ & 0x7Fu));
+    out[1] = (uint8_t)CP_RTCP_PT_RETRANS_RQ;
     out[2] = 0x00;
     out[3] = 0x01;
     out[4] = (uint8_t)(first_seq >> 8);
@@ -186,7 +186,7 @@ int cp_rtcp_parse_sync(struct cp_rtcp_tracker *t, const uint8_t *pkt, size_t len
                        uint64_t now_ns, uint32_t sample_rate)
 {
     if (!t || !pkt || len < 20) return -1;
-    if ((pkt[0] & 0xC0u) != 0x80u || (pkt[1] & 0x7Fu) != (CP_RTCP_PT_SYNC & 0x7Fu))
+    if ((pkt[0] & 0xC0u) != 0x80u || pkt[1] != (uint8_t)CP_RTCP_PT_SYNC)
         return -1;
     uint32_t rtp_now = be32(pkt + 4);
     uint32_t ntp_sec = be32(pkt + 8);
@@ -229,7 +229,7 @@ int cp_rtcp_unwrap_retransmit(const uint8_t *pkt, size_t len,
                               const uint8_t **rtp_out, size_t *rtp_len)
 {
     if (!pkt || !rtp_out || !rtp_len || len < 4 + 36) return -1;
-    if ((pkt[0] & 0xC0u) != 0x80u || (pkt[1] & 0x7Fu) != (CP_RTCP_PT_RETRANS_RS & 0x7Fu))
+    if ((pkt[0] & 0xC0u) != 0x80u || pkt[1] != (uint8_t)CP_RTCP_PT_RETRANS_RS)
         return -1;
     const uint8_t *inner = pkt + 4;
     size_t inner_len = len - 4;
@@ -295,8 +295,8 @@ static void *rtcp_worker(void *arg)
                              (struct sockaddr *)&from, &from_len);
         uint64_t now = rtcp_now_ns();
         if (n > 0) {
-            uint8_t pt = (n >= 2) ? (uint8_t)(buf[1] & 0x7Fu) : 0;
-            if (pt == (CP_RTCP_PT_SYNC & 0x7Fu)) {
+            uint8_t pt = (n >= 2) ? buf[1] : 0u;
+            if (pt == (uint8_t)CP_RTCP_PT_SYNC) {
                 pthread_mutex_lock(&ep->lock);
                 if (!ep->peer_valid && ep->peer_port && from.ss_family == AF_INET) {
                     struct sockaddr_in sin;
@@ -308,7 +308,7 @@ static void *rtcp_worker(void *arg)
                 }
                 (void)cp_rtcp_parse_sync(&ep->tracker, buf, (size_t)n, now, ep->sample_rate);
                 pthread_mutex_unlock(&ep->lock);
-            } else if (pt == (CP_RTCP_PT_RETRANS_RS & 0x7Fu)) {
+            } else if (pt == (uint8_t)CP_RTCP_PT_RETRANS_RS) {
                 const uint8_t *rtp = NULL;
                 size_t rtp_len = 0;
                 if (cp_rtcp_unwrap_retransmit(buf, (size_t)n, &rtp, &rtp_len) == 0 &&
@@ -448,6 +448,17 @@ int cp_rtcp_endpoint_on_rtp(cp_rtcp_endpoint *ep, uint16_t seq, uint64_t now_ns)
     pthread_mutex_unlock(&ep->lock);
     if (new_gap) send_due_nacks(ep, now);
     return fresh;
+}
+
+int cp_rtcp_endpoint_get_sync(cp_rtcp_endpoint *ep, struct cp_rtcp_sync *out)
+{
+    if (!ep || !out) return 0;
+    pthread_mutex_lock(&ep->lock);
+    int valid = ep->tracker.sync.valid ? 1 : 0;
+    if (valid) *out = ep->tracker.sync;
+    else memset(out, 0, sizeof(*out));
+    pthread_mutex_unlock(&ep->lock);
+    return valid;
 }
 
 void cp_rtcp_endpoint_stop(cp_rtcp_endpoint *ep)

@@ -73,6 +73,9 @@ int main(void)
     uint8_t sync2[20] = {0x80, 0xD4, 0, 4,  0,0,0xBB,0x80,  0,0,0,11, 0,0,0,0,  0,1,0x77,0x00};
     assert(cp_rtcp_parse_sync(&t, sync2, sizeof(sync2), 2000000000ULL, 48000) == 0);
     assert(t.sync.drift_ppm == 0);
+    /* 0x54 (missing high bit) must be rejected as non-PT=212 */
+    uint8_t bad_sync[20] = {0x80, 0x54, 0, 4,  0,0,0,0,  0,0,0,12, 0,0,0,0,  0,0,0xBB,0x80};
+    assert(cp_rtcp_parse_sync(&t, bad_sync, sizeof(bad_sync), 2500000000ULL, 48000) == -1);
 
     /* 5. PT=214 Retransmit Response unwrap */
     uint8_t rs[4 + 40] = {0};
@@ -80,6 +83,10 @@ int main(void)
     const uint8_t *inner = NULL; size_t inner_len = 0;
     assert(cp_rtcp_unwrap_retransmit(rs, sizeof(rs), &inner, &inner_len) == 0);
     assert(inner == rs + 4 && inner_len == 40);
+    /* 0x56 (missing high bit) must be rejected as non-PT=214 */
+    uint8_t bad_rs[4 + 40] = {0};
+    bad_rs[0] = 0x80; bad_rs[1] = 0x56; bad_rs[4] = 0x80;
+    assert(cp_rtcp_unwrap_retransmit(bad_rs, sizeof(bad_rs), &inner, &inner_len) == -1);
 
     /* 6. Live UDP endpoint binds a PF-allowed port and authenticates PT=214 before observe_seq */
     uint8_t key[32] = {1};
@@ -119,6 +126,24 @@ int main(void)
     assert(sendto(tx, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst)) == (ssize_t)sizeof(pkt));
     usleep(40000);
     assert(ds.count == 1);
+
+    /* 7. Live PT=212 Sync UDP packet populates cp_rtcp_endpoint_get_sync; 0x54 is ignored */
+    struct cp_rtcp_sync live_sync;
+    memset(&live_sync, 0, sizeof(live_sync));
+    assert(cp_rtcp_endpoint_get_sync(ep, &live_sync) == 0 && live_sync.valid == 0);
+    assert(sendto(tx, bad_sync, sizeof(bad_sync), 0, (struct sockaddr *)&dst, sizeof(dst)) == (ssize_t)sizeof(bad_sync));
+    usleep(40000);
+    assert(cp_rtcp_endpoint_get_sync(ep, &live_sync) == 0 && live_sync.valid == 0);
+    assert(sendto(tx, sync1, sizeof(sync1), 0, (struct sockaddr *)&dst, sizeof(dst)) == (ssize_t)sizeof(sync1));
+    int got_sync = 0;
+    for (int i = 0; i < 20; ++i) {
+        if (cp_rtcp_endpoint_get_sync(ep, &live_sync) == 1) {
+            got_sync = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    assert(got_sync == 1 && live_sync.valid == 1 && live_sync.ntp_sec == 10u && live_sync.rtp_next == 48000u);
 
     close(tx);
     cp_rtcp_endpoint_stop(ep);

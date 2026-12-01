@@ -424,6 +424,23 @@ int si_control_reap_orphan_dio(const char *lock_path) {
     uint32_t owner=si_control_owner_pid();
     if ((uint32_t)held.l_pid==owner || held.l_pid==getpid()) { close(fd); return 0; }
     pid_t orphan=held.l_pid;
+    /* Never kill an active wired CarPlay owner. */
+    const char *wired_path=getenv("MHI2Q_DIO_WIRED_PRIORITY_LOCK");
+    if (!wired_path || !*wired_path) wired_path="/mnt/persist/.mhi2q_dio_wired_priority.lock";
+    int wfd=open(wired_path,O_RDWR);
+    if (wfd>=0) {
+        struct flock wheld; memset(&wheld,0,sizeof(wheld));
+        wheld.l_type=F_WRLCK; wheld.l_whence=SEEK_SET;
+        int wrc=fcntl(wfd,F_GETLK,&wheld);
+        close(wfd);
+        if (wrc!=0 || (wheld.l_type!=F_UNLCK && (wheld.l_pid==orphan || wheld.l_pid>1))) {
+            close(fd);
+            return 0;
+        }
+    } else if (errno!=ENOENT) {
+        close(fd);
+        return 0;
+    }
     (void)kill(orphan,SIGTERM);
     for (unsigned i=0;i<20;++i) {
         struct timespec ts={0,50000000L}; /* 50 ms */

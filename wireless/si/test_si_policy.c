@@ -1,7 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include "si_controller.h"
 #include <assert.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 struct mock { struct si_native_status s; unsigned adds, removes, starts, stops; };
 static int snap(void *v, struct si_native_status *s) { *s = ((struct mock *)v)->s; return 1; }
@@ -79,6 +85,53 @@ int main(void)
 
     /* 5. Reaping non-existent lock path returns 0 cleanly */
     assert(si_control_reap_orphan_dio("/tmp/nonexistent_dio_lock_xyz") == 0);
+
+    /* 6. Reaping must refuse to signal a lock holder that also holds the wired priority lock */
+    {
+        char owner_lock[128], wired_lock[128];
+        snprintf(owner_lock, sizeof(owner_lock), "/tmp/mhi2q_test_owner_%ld.lock", (long)getpid());
+        snprintf(wired_lock, sizeof(wired_lock), "/tmp/mhi2q_test_wired_%ld.lock", (long)getpid());
+        unlink(owner_lock);
+        unlink(wired_lock);
+
+        int ready_pipe[2];
+        assert(pipe(ready_pipe) == 0);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            close(ready_pipe[0]);
+            int ofd = open(owner_lock, O_RDWR | O_CREAT, 0600);
+            int wfd = open(wired_lock, O_RDWR | O_CREAT, 0600);
+            struct flock lk;
+            memset(&lk, 0, sizeof(lk));
+            lk.l_type = F_WRLCK;
+            lk.l_whence = SEEK_SET;
+            int ok = (ofd >= 0 && wfd >= 0 &&
+                      fcntl(ofd, F_SETLK, &lk) == 0 &&
+                      fcntl(wfd, F_SETLK, &lk) == 0);
+            char sig = ok ? '1' : '0';
+            if (write(ready_pipe[1], &sig, 1) != 1) _exit(2);
+            close(ready_pipe[1]);
+            if (!ok) _exit(3);
+            for (;;) pause();
+        }
+        close(ready_pipe[1]);
+        char sig = 0;
+        assert(read(ready_pipe[0], &sig, 1) == 1 && sig == '1');
+        close(ready_pipe[0]);
+
+        assert(setenv("MHI2Q_DIO_WIRED_PRIORITY_LOCK", wired_lock, 1) == 0);
+        assert(si_control_reap_orphan_dio(owner_lock) == 0);
+        int status = 0;
+        assert(waitpid(child, &status, WNOHANG) == 0);
+        assert(kill(child, 0) == 0);
+
+        (void)kill(child, SIGTERM);
+        assert(waitpid(child, &status, 0) == child);
+        unsetenv("MHI2Q_DIO_WIRED_PRIORITY_LOCK");
+        unlink(owner_lock);
+        unlink(wired_lock);
+    }
 
     puts("test_si_policy: ALL PASS");
     return 0;

@@ -655,18 +655,9 @@ static uint64_t ep_monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static int ep_loader_should_stop(screen_egl_present_t *p) {
-    int stop;
-    pthread_mutex_lock(&p->gl_lock);
-    stop = p->loader_stop;
-    pthread_mutex_unlock(&p->gl_lock);
-    return stop;
-}
-
-static int ep_loader_frame(screen_egl_present_t *p, uint64_t elapsed_ms) {
+static int ep_loader_frame(screen_egl_present_t *p) {
     GLenum gl_error = GL_NO_ERROR;
     int ok = -1;
-    (void)elapsed_ms;
     if (!p) return -1;
 
     pthread_mutex_lock(&p->gl_lock);
@@ -690,7 +681,7 @@ static int ep_loader_frame(screen_egl_present_t *p, uint64_t elapsed_ms) {
     if (!p->loader_first_logged) {
         p->loader_first_logged = 1;
         fprintf(stderr,
-                "altscreen_render[loader]: blank waiting window 99 visible %dx%d @30fps\n",
+                "altscreen_render[loader]: blank waiting window 99 visible %dx%d static black\n",
                 p->width, p->height);
     }
     ok = 0;
@@ -710,12 +701,9 @@ out:
     return ok;
 }
 
-/* Start on the completed glass silhouette. A cold/reconnect context may show
- * plane 99 immediately; beginning with the old 0.0s black/outline frames let
- * a decoded picture appear before the PRISM artwork became visible. The light
- * within the glass continues moving from this timestamp. */
-#define EP_PRISM_VISIBLE_MS 2700ULL
-#define EP_LOADER_DEFAULT_MIN_MS 1000ULL
+/* The blank black waiting screen requires no artificial minimum hold by
+ * default; ALTSCREEN_LOADER_MIN_MS can still override this for testing. */
+#define EP_LOADER_DEFAULT_MIN_MS 0ULL
 
 static uint64_t ep_loader_min_hold_ns(void) {
     const char *env = getenv("ALTSCREEN_LOADER_MIN_MS");
@@ -729,40 +717,18 @@ static uint64_t ep_loader_min_hold_ns(void) {
 static void ep_arm_loader_hold(screen_egl_present_t *p) {
     uint64_t now = ep_monotonic_ns();
     uint64_t hold = ep_loader_min_hold_ns();
-    if (p && now != 0 && hold != 0)
-        p->loader_hold_until_ns = now + hold;
+    if (!p) return;
+    p->loader_hold_until_ns = (now != 0 && hold != 0) ? (now + hold) : 0;
 }
 
-/* The waiting loader stops completely before the first video draw. Preserve
- * swap-interval pacing; only wait for unused frame time if an invisible QNX
- * window returns early. This wait is outside gl_lock and never applies to video. */
+/* The synchronous blank black waiting frame is already posted by
+ * screen_egl_present_start_loader(). Keep the loader thread idle without
+ * touching EGL or gl_lock until stopped for decoded-video takeover. */
 static void *ep_loader_thread_main(void *context) {
     screen_egl_present_t *p = (screen_egl_present_t *)context;
-    uint64_t now = ep_monotonic_ns();
-    uint64_t offset = EP_PRISM_VISIBLE_MS * 1000000ULL;
-    uint64_t started = now > offset ? now - offset : 0;
-
-    while (!ep_loader_should_stop(p)) {
-        uint64_t now = ep_monotonic_ns();
-        uint64_t elapsed_ms = (started != 0 && now >= started)
-            ? (now - started) / 1000000ULL : 0;
-
-        if (ep_loader_frame(p, elapsed_ms) == 1) break;
-        uint64_t end = ep_monotonic_ns();
-        uint64_t remaining = __sync_fetch_and_add(&p->loader_stream_pending, 0)
-            ? alt_loader_decode_remaining_ns(now, end)
-            : alt_frame_remaining_ns(now, end);
-        if (remaining) {
-            uint64_t sleep_end = end + remaining;
-            while (!__sync_fetch_and_add(&p->loader_stop, 0)) {
-                uint64_t cur = ep_monotonic_ns();
-                if (!cur || cur >= sleep_end) break;
-                uint64_t step = sleep_end - cur;
-                if (step > 2000000ULL) step = 2000000ULL;
-                struct timespec pause = {0, (long)step};
-                nanosleep(&pause, NULL);
-            }
-        }
+    while (!__sync_fetch_and_add(&p->loader_stop, 0)) {
+        struct timespec pause = { 0, 20L * 1000L * 1000L };
+        nanosleep(&pause, NULL);
     }
     __sync_synchronize();
     p->loader_exited = 1;
@@ -788,7 +754,7 @@ int screen_egl_present_start_loader(screen_egl_present_t *p) {
     /* Post one fully visible waiting frame synchronously. The next phone IDR
      * can now take over at any time without beating an unstarted loader thread
      * or exposing an old video buffer from the previous session. */
-    if (ep_loader_frame(p, EP_PRISM_VISIBLE_MS) != 0) return -1;
+    if (ep_loader_frame(p) != 0) return -1;
     pthread_mutex_lock(&p->gl_lock);
     result = pthread_create(&p->loader_thread, NULL, ep_loader_thread_main, p);
     if (result == 0) p->loader_thread_started = 1;

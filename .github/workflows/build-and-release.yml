@@ -208,12 +208,22 @@ jobs:
               -lsocket \
               -o /tmp/libdio_receiver_bridge.stock210.so
             # Verify stock210 receiver bridge exports and no unresolved internal mhi2q_* symbols
-            ! $NM -D --undefined-only /tmp/libdio_receiver_bridge.stock210.so | grep -q ' mhi2q_'
+            UNDEF="$($NM -D --undefined-only /tmp/libdio_receiver_bridge.stock210.so)"
+            if grep -q " mhi2q_" <<< "$UNDEF"; then
+              echo "FAIL: unresolved internal mhi2q_* symbol in libdio_receiver_bridge.stock210.so" >&2
+              grep " mhi2q_" <<< "$UNDEF" >&2
+              exit 1
+            fi
+            DEF="$($NM -D --defined-only /tmp/libdio_receiver_bridge.stock210.so)"
             for sym in kill bind mhi2q_si_transport_install mhi2q_si_transport_initialized \
                        mhi2q_now_playing_capture mhi2q_now_playing_submit \
                        mhi2q_si_state_install mhi2q_si_location_install; do
-              $NM -D --defined-only /tmp/libdio_receiver_bridge.stock210.so | grep -q " $sym\$"
+              if ! grep -q " ${sym}\$" <<< "$DEF"; then
+                echo "FAIL: missing required symbol ${sym} in libdio_receiver_bridge.stock210.so" >&2
+                exit 1
+              fi
             done
+            echo "Verified libdio_receiver_bridge.stock210.so symbols OK"
             cp /tmp/dio_owner_exec /tmp/wireless_dio_supervisor /tmp/wireless_runtime \
                /tmp/mhi2q_mdns_probe /tmp/si_control_client /tmp/libdio_receiver_bridge.stock210.so \
                /src/build/auto-out/wireless-kit/hooks/

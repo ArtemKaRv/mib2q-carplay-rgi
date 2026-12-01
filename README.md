@@ -26,10 +26,10 @@ Built on top of [`luka-dev/mib2q-carplay-rgi`](https://github.com/luka-dev/mib2q
 
 | Area | Improvement |
 | --- | --- |
-| **Clean GPU AltScreen** | Removed PRISM waiting animation & watermark from `altscreen_render` — pure black waiting state with zero-copy hardware OMX → Adreno 320 `EGLImage` presentation. |
+| **Clean GPU AltScreen** | Removed PRISM waiting animation & watermark from `altscreen_render` — pure black waiting state with instant zero-delay takeover (0 ms waiting hold, no 30 FPS idle GPU draws) and zero-copy hardware OMX → Adreno 320 `EGLImage` presentation. |
 | **MainHigh 102 UDP RTCP** | Added wrap-safe 16-bit RTP sequence tracking, immediate bounded `PT=213` NACK retransmission, `PT=214` AEAD unwrap, and `PT=212` NTP/RTP clock sync. |
-| **Live MMI Wi-Fi Sync** | `wireless_wifi_sync.sh` tracks live `uap0` SSID, channel, IP, MAC, and hotspot passphrase in RAM (zero eMMC writes) and restarts the supervisor automatically on changes. |
-| **Connection & RFCOMM Recovery** | Bounded exponential backoff on cold-boot BT peers and RFCOMM drops without disrupting active IP media; call & charging-USB preemption guards; orphan DIO cleanup. |
+| **Live MMI Wi-Fi Sync** | `wireless_wifi_sync.sh` tracks live `uap0` SSID, channel, IP, MAC, and hotspot passphrase in RAM (zero eMMC writes) with explicit QNX `PATH` handling, automatically waits while the hotspot is disabled (no `dio_manager` crash loop), and restarts the supervisor on changes. |
+| **Connection & Recovery** | **Standalone `wireless_dio_supervisor`:** bounded peer-reachability monitoring on `uap0` after RFCOMM drops without disrupting active IP media, plus EU channels 1–13. **SI Stage-2 policy scaffolding:** `si_controller` / `TransportDevicePolicy` and opt-in orphan DIO reaping with a wired-priority guard. |
 | **One-Click Auto-Installer & CI** | Automated M.I.B. installer (`install_wireless_MoreIncredibleBash`) with fixed `apps/sbin/beta/micropython` discovery + GitHub Actions CI & Release pipeline. |
 
 ---
@@ -172,6 +172,9 @@ For `mib2q-wireless-p5092-auto-*.zip`:
 - **Automatic live Wi-Fi sync:** `wireless_dio_supervisor.sh` reads your live `SSID`, `Channel`, `IP`, `MAC`, and hotspot passphrase (falling back to `11-qq-AA` if unreadable) directly in RAM — changing Wi-Fi settings in the MMI automatically restarts the supervisor with the updated credentials without rebooting or writing to eMMC.
 - **Safe instant disable:** create `/mnt/app/root/hooks/disable_wireless` to pause wireless CarPlay while keeping wired CarPlay active.
 - **Logs:** `/tmp/wireless_carplay.log`.
+
+> [!NOTE]
+> **Bluetooth MAC (`MHI2Q_CP_BT_MAC`):** In `/mnt/app/root/hooks/wireless_carplay.env`, the installer defaults `MHI2Q_CP_BT_MAC` to the `uap0` MAC. On Marvell SD8787 hardware, the unit's real Bluetooth MAC may differ — if the iPhone does not automatically associate with the Wi-Fi hotspot after BT pairing, check the real BT MAC and update `MHI2Q_CP_BT_MAC` in `/mnt/app/root/hooks/wireless_carplay.env`.
 
 <details>
 <summary><b>🔄 Uninstall / Rollback to Stock</b></summary>

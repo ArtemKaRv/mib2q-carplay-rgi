@@ -87,6 +87,7 @@ impl Recovery {
         self.due = now.saturating_add(1000);
         true // Cancel any old discovery/connect task on this native transition.
     }
+    #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
     pub fn probe_due(&mut self, now: u64, available: bool) -> Option<u32> {
         if !available
             || self.stage != Stage::AwaitPeer
@@ -99,6 +100,7 @@ impl Recovery {
         self.probing = true;
         self.generation
     }
+    #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
     pub fn reachable(&mut self, generation: u32, available: bool) -> Option<Vec<u8>> {
         if self.generation != Some(generation)
             || self.stage != Stage::AwaitPeer
@@ -111,12 +113,14 @@ impl Recovery {
         self.probing = false;
         self.template.clone()
     }
+    #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
     pub fn probe_cancelled(&mut self) {
         if self.stage == Stage::AwaitPeer {
             self.probing = false;
         }
     }
-    /// Cold-boot with an already-connected BT peer before any RFCOMM handshake.
+    /// Cold-boot with an already-connected BT peer before any RFCOMM handshake;
+    /// monitor uap0 reachability in a bounded window until BT/RFCOMM establishes.
     pub fn seed_existing_peer(&mut self, peer: String, now: u64) {
         if peer.is_empty() || matches!(self.stage, Stage::Streaming | Stage::Starting | Stage::AwaitingMedia) {
             return;
@@ -127,7 +131,8 @@ impl Recovery {
         self.due = now.saturating_add(RFCOMM_BASE_BACKOFF_MS);
         self.probing = false;
     }
-    /// RFCOMM bootstrap link dropped; schedule bounded reconnect unless media is still active.
+    /// RFCOMM bootstrap link dropped; schedule bounded uap0 reachability
+    /// monitoring until BT/RFCOMM re-establishes unless media is still active.
     pub fn rfcomm_lost(&mut self, generation: u32, peer: String, now: u64) -> bool {
         if self.generation != Some(generation) || peer.is_empty() {
             return false;
@@ -144,27 +149,31 @@ impl Recovery {
         self.probing = false;
         true
     }
-    /// Returns true while awaiting RFCOMM re-establishment for a known peer.
+    /// Returns true while monitoring uap0 peer reachability in a bounded window
+    /// for a known peer awaiting BT/RFCOMM re-establishment.
     #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
     pub fn awaiting_rfcomm(&self) -> bool {
         self.stage == Stage::AwaitRfcomm
     }
     /// Called when an IP/mDNS probe confirms the peer is reachable on uap0 while
-    /// awaiting RFCOMM re-establishment; keeps the bounded window alive.
+    /// awaiting BT/RFCOMM re-establishment; slows probes to the maximum interval
+    /// without resetting the bounded attempt ceiling.
     #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
     pub fn rfcomm_peer_reachable(&mut self, now: u64) {
         if self.stage == Stage::AwaitRfcomm {
-            self.rfcomm_attempts = 0;
+            self.probing = false;
             self.due = now.saturating_add(RFCOMM_MAX_BACKOFF_MS);
         }
     }
-    /// Returns the peer identifier when a bounded RFCOMM reconnect attempt is due.
+    /// Returns the peer identifier when the next bounded uap0 reachability probe
+    /// is due while awaiting BT/RFCOMM re-establishment.
     pub fn rfcomm_reconnect_due(&mut self, now: u64) -> Option<String> {
         if self.stage != Stage::AwaitRfcomm || now < self.due {
             return None;
         }
         if self.rfcomm_attempts >= RFCOMM_MAX_ATTEMPTS {
             self.stage = Stage::Dormant;
+            self.probing = false;
             return None;
         }
         let peer = self.rfcomm_peer.clone()?;
@@ -264,7 +273,8 @@ mod tests {
             r.rfcomm_reconnect_due(5100),
             Some("bt:aa:bb:cc:dd:ee:ff".to_string())
         );
-        // Reaching the peer on uap0 refreshes the bounded wait window.
+        // Reaching the peer on uap0 slows probes to RFCOMM_MAX_BACKOFF_MS without
+        // resetting the bounded attempt counter.
         r.rfcomm_peer_reachable(5200);
         assert!(r.awaiting_rfcomm());
         assert_eq!(r.rfcomm_reconnect_due(5200 + RFCOMM_MAX_BACKOFF_MS - 1), None);
@@ -272,5 +282,26 @@ mod tests {
             r.rfcomm_reconnect_due(5200 + RFCOMM_MAX_BACKOFF_MS),
             Some("bt:aa:bb:cc:dd:ee:ff".to_string())
         );
+        // Repeated uap0 reachability confirmations must still exhaust
+        // RFCOMM_MAX_ATTEMPTS and transition cleanly to Dormant.
+        let mut now = 5200 + RFCOMM_MAX_BACKOFF_MS;
+        for _ in 2..RFCOMM_MAX_ATTEMPTS {
+            now += 100;
+            r.rfcomm_peer_reachable(now);
+            assert!(r.awaiting_rfcomm());
+            assert_eq!(r.rfcomm_reconnect_due(now + RFCOMM_MAX_BACKOFF_MS - 1), None);
+            now += RFCOMM_MAX_BACKOFF_MS;
+            assert_eq!(
+                r.rfcomm_reconnect_due(now),
+                Some("bt:aa:bb:cc:dd:ee:ff".to_string())
+            );
+        }
+        now += 100;
+        r.rfcomm_peer_reachable(now);
+        assert!(r.awaiting_rfcomm());
+        now += RFCOMM_MAX_BACKOFF_MS;
+        assert_eq!(r.rfcomm_reconnect_due(now), None);
+        assert!(!r.awaiting_rfcomm());
+        assert_eq!(r.rfcomm_reconnect_due(now + RFCOMM_MAX_BACKOFF_MS), None);
     }
 }

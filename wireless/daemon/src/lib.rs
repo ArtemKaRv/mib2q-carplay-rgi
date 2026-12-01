@@ -423,7 +423,7 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
                             (Some(old_gen), None, Some(prev_peer)) => {
                                 let scheduled = recovery.rfcomm_lost(old_gen, prev_peer.key.clone(), time_ms());
                                 if scheduled {
-                                    eprintln!("[wireless-recovery] rfcomm lost gen={old_gen} peer={}; scheduling bounded reconnect", prev_peer.key);
+                                    eprintln!("[wireless-recovery] rfcomm lost gen={old_gen} peer={}; monitoring peer on uap0 while awaiting BT/RFCOMM", prev_peer.key);
                                 }
                                 scheduled
                             }
@@ -552,8 +552,10 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
                 connector.probe(config.clone(), peer.key.clone(), generation);
             }
         }
+        // Monitor peer reachability on uap0 in a bounded window until BT/RFCOMM
+        // re-establishes (no outbound RFCOMM initiation is performed here).
         if let Some(peer_key) = recovery.rfcomm_reconnect_due(time_ms()) {
-            eprintln!("[wireless-recovery] rfcomm reconnect window due for peer={peer_key}");
+            eprintln!("[wireless-recovery] uap0 reachability probe due while awaiting BT/RFCOMM peer={peer_key}");
             #[cfg(target_os = "nto")]
             connector.probe(config.clone(), peer_key, 0);
         }
