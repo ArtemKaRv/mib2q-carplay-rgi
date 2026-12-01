@@ -657,16 +657,14 @@ HOOK_EXPORT int SocketRecvFrom(int fd,void *buffer,size_t capacity,size_t *lengt
                 uint16_t seq=(uint16_t)(((uint16_t)packet[2]<<8)|packet[3]);
                 uint32_t stamp=((uint32_t)packet[4]<<24)|((uint32_t)packet[5]<<16)|
                                ((uint32_t)packet[6]<<8)|packet[7];
+                int fresh=1;
                 if(s->rtcp){
                     if(from && from_len && *from_len>=sizeof(struct sockaddr_in))
                         cp_rtcp_endpoint_set_peer(s->rtcp,(const struct sockaddr *)from,(socklen_t)*from_len);
-                    if(!cp_rtcp_endpoint_on_rtp(s->rtcp,seq,0)){
-                        if(length)*length=0;
-                        pthread_mutex_unlock(&media_rx_lock);
-                        return 0;
-                    }
+                    fresh=cp_rtcp_endpoint_on_rtp(s->rtcp,seq,0);
                 }
-                err=cp_wireless_audio_receive((uint8_t *)ctx+32,stamp,packet+12,n-36);
+                if(fresh)
+                    err=cp_wireless_audio_receive((uint8_t *)ctx+32,stamp,packet+12,n-36);
             }
             if(!err)*length=n-24;
         }

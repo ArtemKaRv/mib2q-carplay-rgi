@@ -138,8 +138,8 @@ impl Config {
         if let Some(id) = &config.pairing_id {
             validate_pairing_id(id)?;
         }
-        if !(1..=11).contains(&config.channel) {
-            return Err("MHI2Q_CP_CHANNEL must be 1..11 for this US unit".into());
+        if !(1..=13).contains(&config.channel) {
+            return Err("MHI2Q_CP_CHANNEL must be 1..13 for 2.4 GHz AP".into());
         }
         if config.ssid.len() > 32 || !(8..=63).contains(&config.passphrase.len()) {
             return Err("invalid AP SSID or WPA2 passphrase length".into());
@@ -1009,5 +1009,34 @@ mod tests {
             .unwrap();
         assert!(subscription.media_item_attributes.unwrap().title);
         assert!(subscription.playback_attributes.unwrap().elapsed_ms);
+    }
+
+    #[test]
+    fn eu_24ghz_channels_up_to_13_are_accepted() {
+        let dir = std::env::temp_dir().join(format!("mhi2q-ch13-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("dio_manager.json");
+        std::fs::write(&path, include_str!("../probes/dio_manager.fixture.json")).unwrap();
+        let lookup = |ch: &'static str| {
+            let dir_str = dir.to_str().unwrap().to_string();
+            move |key: &str| -> Option<String> {
+                Some(match key {
+                    "IPL_CONFIG_DIR_DIO_MANAGER" => dir_str.clone(),
+                    "MHI2Q_CP_MODEL" | "MHI2Q_CP_SERIAL" | "MHI2Q_CP_HARDWARE" => "v".into(),
+                    "MHI2Q_CP_BT_MAC" | "MHI2Q_CP_DEVICE_ID" => "02:00:00:00:00:01".into(),
+                    "MHI2Q_CP_SSID" => "AudiEU".into(),
+                    "MHI2Q_CP_PASSPHRASE" => "testpassword".into(),
+                    "MHI2Q_CP_CHANNEL" => ch.into(),
+                    "MHI2Q_CP_IP_ADDRESS" => "192.168.1.1".into(),
+                    "MHI2Q_CP_AIRPLAY_PORT" => "5000".into(),
+                    _ => return None,
+                })
+            }
+        };
+        assert_eq!(Config::from_lookup(&lookup("13")).unwrap().channel, 13);
+        assert!(Config::from_lookup(&lookup("14")).is_err());
+        assert!(Config::from_lookup(&lookup("0")).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

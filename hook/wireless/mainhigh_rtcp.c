@@ -324,15 +324,19 @@ static void *rtcp_worker(void *arg)
                     memcpy(key, ep->read_key, 32);
                     deliver = ep->deliver;
                     uctx = ep->user_ctx;
-                    fresh = cp_rtcp_observe_seq(&ep->tracker, seq, now);
-                    if (fresh) ep->tracker.retrans_recovered++;
                     pthread_mutex_unlock(&ep->lock);
 
-                    if (fresh && deliver) {
-                        size_t cipher_len = rtp_len - 36;
-                        if (cp_pair_open(key, rtp + rtp_len - 8, rtp + 4, 8,
-                                         rtp + 12, cipher_len, rtp + rtp_len - 24,
-                                         plain) == 0) {
+                    /* Authenticate AEAD BEFORE updating sequence tracker so forged/corrupt
+                     * packets can never poison seen_mask or cancel pending NACKs. */
+                    size_t cipher_len = rtp_len - 36;
+                    if (cp_pair_open(key, rtp + rtp_len - 8, rtp + 4, 8,
+                                     rtp + 12, cipher_len, rtp + rtp_len - 24,
+                                     plain) == 0) {
+                        pthread_mutex_lock(&ep->lock);
+                        fresh = cp_rtcp_observe_seq(&ep->tracker, seq, now);
+                        if (fresh) ep->tracker.retrans_recovered++;
+                        pthread_mutex_unlock(&ep->lock);
+                        if (fresh && deliver) {
                             (void)deliver(uctx, seq, stamp, plain, cipher_len);
                         }
                     }
@@ -377,14 +381,25 @@ cp_rtcp_endpoint *cp_rtcp_endpoint_start(uint64_t generation,
     if (fd < 0) goto fail;
     struct timeval tv = {0, 25000}; /* 25 ms poll for timely NACK pacing */
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    /* Prefer UDP ports explicitly allowed by uap0 PF rules before falling back
+     * to ephemeral port 0 (which PF blocks for inbound PT=212 Sync packets). */
+    static const uint16_t preferred_ports[] = { 6001u, 6011u, 6021u, 7011u, 7071u, 5020u, 0u };
     struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = 0;
     socklen_t alen = sizeof(addr);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+    int bound = 0;
+    for (unsigned i = 0; i < sizeof(preferred_ports) / sizeof(preferred_ports[0]); ++i) {
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(preferred_ports[i]);
+        alen = sizeof(addr);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+            getsockname(fd, (struct sockaddr *)&addr, &alen) == 0) {
+            bound = 1;
+            break;
+        }
+    }
+    if (!bound) {
         close(fd);
         goto fail;
     }

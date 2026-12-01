@@ -32,6 +32,29 @@ if [ "${MHI2Q_CP_RECEIVER:-}" = stock210 ]; then
 fi
 
 _poll=${MHI2Q_CP_WIFI_POLL:-15}
+# Allow wireless_runtime's full 25s graceful stop window before SIGKILL fallback
+# so dio_manager/mhi2q-wireless-daemon/mdnsd are never orphaned.
+_stop_wait=${MHI2Q_CP_STOP_WAIT:-30}
+CHILD=""
+
+stop_child_gracefully() {
+    [ -n "$CHILD" ] || return 0
+    kill "$CHILD" 2>/dev/null || true
+    _k=0
+    while kill -0 "$CHILD" 2>/dev/null && [ "$_k" -lt "$_stop_wait" ]; do
+        sleep 1
+        _k=$((_k + 1))
+    done
+    if kill -0 "$CHILD" 2>/dev/null; then
+        echo "[wireless-dio] child $CHILD did not exit after ${_stop_wait}s; sending SIGKILL" >&2
+        kill -9 "$CHILD" 2>/dev/null || true
+    fi
+    wait "$CHILD" 2>/dev/null || true
+    CHILD=""
+}
+
+trap 'stop_child_gracefully; exit 0' 1 2 15
+
 while :; do
     [ -f "$H/disable_wireless" ] && exit 0
     if command -v sync_live_wifi >/dev/null 2>&1; then
@@ -52,25 +75,21 @@ while :; do
     while kill -0 "$CHILD" 2>/dev/null; do
         sleep "$_poll"
         if [ -f "$H/disable_wireless" ]; then
-            kill "$CHILD" 2>/dev/null || true
-            wait "$CHILD" 2>/dev/null || true
+            stop_child_gracefully
             exit 0
         fi
         if command -v sync_live_wifi >/dev/null 2>&1; then
             sync_live_wifi
-            if [ "$WIFI_SIG" != "$LAST_SIG" ]; then
-                echo "[wireless-dio] Wi-Fi settings changed (SSID=${MHI2Q_CP_SSID:-<empty>} CH=${MHI2Q_CP_CHANNEL} IP=${MHI2Q_CP_IP_ADDRESS}); restarting supervisor"
-                kill "$CHILD" 2>/dev/null || true
-                _k=0
-                while kill -0 "$CHILD" 2>/dev/null && [ "$_k" -lt 5 ]; do
-                    sleep 1
-                    _k=$((_k + 1))
-                done
-                kill -9 "$CHILD" 2>/dev/null || true
+            if [ -n "${MHI2Q_CP_SSID:-}" ] && [ "$WIFI_SIG" != "$LAST_SIG" ]; then
+                echo "[wireless-dio] Wi-Fi settings changed (SSID=${MHI2Q_CP_SSID} CH=${MHI2Q_CP_CHANNEL} IP=${MHI2Q_CP_IP_ADDRESS}); restarting supervisor"
+                stop_child_gracefully
                 break
             fi
         fi
     done
-    wait "$CHILD" 2>/dev/null || true
+    if [ -n "$CHILD" ]; then
+        wait "$CHILD" 2>/dev/null || true
+        CHILD=""
+    fi
     sleep 3
 done
