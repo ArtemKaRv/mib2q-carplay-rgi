@@ -532,12 +532,16 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
         #[cfg(target_os = "nto")]
         {
             let available = machine.as_ref().is_some_and(|m| m.wireless_available());
-            if !available {
+            let awaiting_rfcomm = recovery.awaiting_rfcomm();
+            if !available && !awaiting_rfcomm {
                 connector.reset();
                 recovery.probe_cancelled();
             }
             if let Some(generation) = connector.tick() {
-                if let Some(reply) = recovery.reachable(generation, available) {
+                if generation == 0 && awaiting_rfcomm {
+                    eprintln!("[wireless-recovery] peer reachable on uap0 while awaiting RFCOMM");
+                    recovery.rfcomm_peer_reachable(time_ms());
+                } else if let Some(reply) = recovery.reachable(generation, available) {
                     receiver.start(generation)?;
                     pending_starts.push_back((generation, reply));
                 }

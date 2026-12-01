@@ -8,9 +8,9 @@ _cp_hex_to_str() {
         _b=${_hx%"${_hx#??}"}; _hx=${_hx#??}
         case $_b in
             [0-9a-fA-F][0-9a-fA-F])
-                _d=$((0x$_b))
+                _d=$((16#$_b))
                 [ "$_d" -eq 0 ] && break
-                _out=$_out$(printf "\\$((_d/64))$((_d/8%8))$((_d%8))") ;;
+                _out=$_out$(printf '%b' "\\0$((_d/64))$((_d/8%8))$((_d%8))") ;;
             *) break ;;
         esac
     done
@@ -21,8 +21,8 @@ sync_live_wifi() {
     _cfg=${MHI2Q_UAPUTL_CFG:-/tmp/uaputl.cfg}
     _db=${MHI2Q_PERSIST_DB:-/mnt/persist/var/fw/persistence.sqlite}
     if [ -r "$_cfg" ]; then
-        _ssid=$(awk -F= '/^[[:space:]]*SSID[[:space:]]*=/{gsub(/^[[:space:]"]+|[[:space:]"]+$/,"",$2); print $2; exit}' "$_cfg" 2>/dev/null)
-        _chan=$(awk -F= '/^[[:space:]]*Channel[[:space:]]*=/{gsub(/^[[:space:]]+/,"",$2); print $2; exit}' "$_cfg" 2>/dev/null)
+        _ssid=$(awk '/^[ \t]*SSID[ \t]*=/{sub(/^[^=]*=[ \t]*"?/,""); sub(/"?[ \t]*$/,""); print; exit}' "$_cfg" 2>/dev/null)
+        _chan=$(awk '/^[ \t]*Channel[ \t]*=/{sub(/^[^=]*=[ \t]*/,""); sub(/[ \t]*$/,""); print; exit}' "$_cfg" 2>/dev/null)
         [ -n "$_ssid" ] && MHI2Q_CP_SSID="$_ssid"
         [ -n "$_chan" ] && MHI2Q_CP_CHANNEL="$_chan"
     fi
@@ -33,7 +33,9 @@ sync_live_wifi() {
         [ -n "$_ip" ] && MHI2Q_CP_IP_ADDRESS="$_ip"
         if [ -n "$_mac" ]; then
             MHI2Q_CP_DEVICE_ID="$_mac"
-            MHI2Q_CP_BT_MAC="$_mac"
+            # Preserve an explicit Bluetooth MAC from wireless_carplay.env;
+            # on Marvell SD8787 the BT radio MAC can differ from uap0's Wi-Fi MAC.
+            [ -n "${MHI2Q_CP_BT_MAC:-}" ] || MHI2Q_CP_BT_MAC="$_mac"
         fi
     fi
     if command -v sqlite3 >/dev/null 2>&1 && [ -r "$_db" ]; then
@@ -44,7 +46,10 @@ sync_live_wifi() {
             [ -n "$_pass" ] && MHI2Q_CP_PASSPHRASE="$_pass"
         fi
     fi
-    [ -n "${MHI2Q_CP_PASSPHRASE:-}" ] || MHI2Q_CP_PASSPHRASE="11-qq-AA"
+    if [ -z "${MHI2Q_CP_PASSPHRASE:-}" ]; then
+        echo "[wireless-wifi] WARN: MHI2Q_CP_PASSPHRASE unreadable from env/sqlite; falling back to placeholder" >&2
+        MHI2Q_CP_PASSPHRASE="11-qq-AA"
+    fi
     [ -n "${MHI2Q_CP_CHANNEL:-}" ] || MHI2Q_CP_CHANNEL="11"
     [ -n "${MHI2Q_CP_IP_ADDRESS:-}" ] || MHI2Q_CP_IP_ADDRESS="192.168.1.1"
     export MHI2Q_CP_SSID MHI2Q_CP_CHANNEL MHI2Q_CP_IP_ADDRESS MHI2Q_CP_DEVICE_ID MHI2Q_CP_BT_MAC MHI2Q_CP_PASSPHRASE

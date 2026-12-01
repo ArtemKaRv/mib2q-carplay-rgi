@@ -144,6 +144,20 @@ impl Recovery {
         self.probing = false;
         true
     }
+    /// Returns true while awaiting RFCOMM re-establishment for a known peer.
+    #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
+    pub fn awaiting_rfcomm(&self) -> bool {
+        self.stage == Stage::AwaitRfcomm
+    }
+    /// Called when an IP/mDNS probe confirms the peer is reachable on uap0 while
+    /// awaiting RFCOMM re-establishment; keeps the bounded window alive.
+    #[cfg_attr(not(target_os = "nto"), allow(dead_code))]
+    pub fn rfcomm_peer_reachable(&mut self, now: u64) {
+        if self.stage == Stage::AwaitRfcomm {
+            self.rfcomm_attempts = 0;
+            self.due = now.saturating_add(RFCOMM_MAX_BACKOFF_MS);
+        }
+    }
     /// Returns the peer identifier when a bounded RFCOMM reconnect attempt is due.
     pub fn rfcomm_reconnect_due(&mut self, now: u64) -> Option<String> {
         if self.stage != Stage::AwaitRfcomm || now < self.due {
@@ -245,8 +259,17 @@ mod tests {
         // After media ends, RFCOMM loss schedules bounded recovery.
         r.observe(9, ReceiverPhase::Ended, 4000);
         assert!(r.rfcomm_lost(9, "bt:aa:bb:cc:dd:ee:ff".to_string(), 4100));
+        assert!(r.awaiting_rfcomm());
         assert_eq!(
             r.rfcomm_reconnect_due(5100),
+            Some("bt:aa:bb:cc:dd:ee:ff".to_string())
+        );
+        // Reaching the peer on uap0 refreshes the bounded wait window.
+        r.rfcomm_peer_reachable(5200);
+        assert!(r.awaiting_rfcomm());
+        assert_eq!(r.rfcomm_reconnect_due(5200 + RFCOMM_MAX_BACKOFF_MS - 1), None);
+        assert_eq!(
+            r.rfcomm_reconnect_due(5200 + RFCOMM_MAX_BACKOFF_MS),
             Some("bt:aa:bb:cc:dd:ee:ff".to_string())
         );
     }
