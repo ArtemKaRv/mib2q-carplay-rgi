@@ -193,7 +193,7 @@ jobs:
               -DMHI2Q_CAPTURE_BRIDGE \
               -DMHI2Q_BRIDGE_PRESTART \
               -DMHI2Q_BRIDGE_DISPLAY_MODE=0 \
-              -DMHI2Q_CAPTURE_INTERFACE_NAME='"uap0"' \
+              -DMHI2Q_CAPTURE_INTERFACE_NAME=\"uap0\" \
               -DMHI2Q_BRIDGE_STOCK210 \
               -DMHI2Q_BRIDGE_SI_TRANSPORT \
               -DMHI2Q_BRIDGE_PROPERTY_HANDOFF \
