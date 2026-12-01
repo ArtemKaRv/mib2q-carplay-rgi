@@ -557,7 +557,8 @@ static void *worker_main(void *arg) {
         if ((v=getenv("MHI2Q_CP_ALLOW_WIRELESS")) && v[0]=='0') pol.wireless_allowed=0;
         if ((v=getenv("MHI2Q_CP_AUTO_CONNECT")) && v[0]=='0') pol.auto_connect=0;
         si_control_set_policy(&pol);
-        (void)si_control_reap_orphan_dio(NULL);
+        if (g_cfg.wireless && (v=getenv("MHI2Q_CP_REAP_ORPHAN")) && v[0]=='1')
+            (void)si_control_reap_orphan_dio(NULL);
     }
 #endif
     if (g_cfg.track_jobs) {

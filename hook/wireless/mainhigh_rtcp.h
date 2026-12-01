@@ -84,6 +84,8 @@ void cp_rtcp_endpoint_set_peer(cp_rtcp_endpoint *ep, const struct sockaddr *from
                                socklen_t from_len);
 /* Returns 1 if fresh, 0 if duplicate. Triggers immediate NACK wake on gap. */
 int cp_rtcp_endpoint_on_rtp(cp_rtcp_endpoint *ep, uint16_t seq, uint64_t now_ns);
+/* Copies the latest PT=212 clock sync snapshot; returns 1 if valid, 0 otherwise. */
+int cp_rtcp_endpoint_get_sync(cp_rtcp_endpoint *ep, struct cp_rtcp_sync *out);
 void cp_rtcp_endpoint_stop(cp_rtcp_endpoint *ep);
 
 #endif

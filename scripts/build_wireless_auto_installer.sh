@@ -19,6 +19,14 @@ for bsh in "$INST/base/custom.sh" "$UNINST/base/custom.sh"; do
 done
 
 # 2. Embed the verified wireless-kit payloads (single source of truth for scripts)
+EXPECTED_BT_GRAFT_SHA="fc5f2d787e0062e1c145101689095b363b51b42f861b8a900863fe0593b8d606"
+ACTUAL_BT_GRAFT_SHA="$(sha256sum "$OUT/wireless-kit/bin/btstack" | awk '{print $1}')"
+if [ "$ACTUAL_BT_GRAFT_SHA" != "$EXPECTED_BT_GRAFT_SHA" ]; then
+    echo "FAIL: $OUT/wireless-kit/bin/btstack SHA-256 mismatch!" >&2
+    echo "  expected: $EXPECTED_BT_GRAFT_SHA" >&2
+    echo "  actual:   $ACTUAL_BT_GRAFT_SHA" >&2
+    exit 1
+fi
 cp "$OUT/wireless-kit/bin/btstack" "$INST/wireless/bin/btstack"
 cp "$OUT/wireless-kit/hooks/libcarplay_wireless_stock210.so" "$INST/wireless/hooks/"
 cp "$OUT/wireless-kit/hooks/libcarplay_wireless_apac.so" "$INST/wireless/hooks/"
@@ -383,8 +391,8 @@ if [ ! -f "$ENV_FILE" ]; then
     PASS_FOUND=0
     BT_MAC=""
     if [ -r /tmp/uaputl.cfg ]; then
-        SSID=$(awk '/^[ \t]*SSID[ \t]*=/{sub(/^[^=]*=[ \t]*"?/,""); sub(/"?[ \t]*$/,""); print; exit}' /tmp/uaputl.cfg)
-        CHAN=$(awk '/^[ \t]*Channel[ \t]*=/{sub(/^[^=]*=[ \t]*/,""); sub(/[ \t]*$/,""); print; exit}' /tmp/uaputl.cfg)
+        SSID=$(awk '/^[ \t]*SSID[ \t]*=/{sub(/^[^=]*=[ \t]*/,""); if (/^"/) { sub(/^"/,""); sub(/".*$/,"") } else { sub(/[ \t]*#.*$/,""); sub(/[ \t]*$/,"") } print; exit}' /tmp/uaputl.cfg)
+        CHAN=$(awk '/^[ \t]*Channel[ \t]*=/{sub(/^[^=]*=[ \t]*/,""); sub(/[ \t]*#.*$/,""); sub(/^"/,""); sub(/"?[ \t]*$/,""); print; exit}' /tmp/uaputl.cfg)
         [ -n "$CHAN" ] || CHAN="11"
     fi
     AP_IP=$(ifconfig uap0 2>/dev/null | awk '/inet /{print $2; exit}')
@@ -500,10 +508,35 @@ mount -uw /mnt/app    2>/dev/null || true
 mount -uw /mnt/system 2>/dev/null || true
 
 H=/mnt/app/root/hooks
-# Stop running wireless supervisor & daemon cleanly before removing hooks
+# 1. Create disable_wireless flag first so supervisor loop will not restart children
 [ -d "$H" ] && : > "$H/disable_wireless" 2>/dev/null || true
+
+# 2. Stop running wireless_dio_supervisor.sh shell loop via its PID file
+PID_FILE=/tmp/wireless_dio_supervisor.pid
+if [ -r "$PID_FILE" ]; then
+    SUP_PID=
+    read SUP_PID < "$PID_FILE" 2>/dev/null || true
+    case "$SUP_PID" in
+        ''|*[!0-9]*) ;;
+        *)
+            kill "$SUP_PID" 2>/dev/null || true
+            _w=0
+            while kill -0 "$SUP_PID" 2>/dev/null && [ "$_w" -lt 5 ]; do
+                sleep 1
+                _w=$((_w + 1))
+            done
+            if kill -0 "$SUP_PID" 2>/dev/null; then
+                kill -9 "$SUP_PID" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    rm -f "$PID_FILE"
+fi
+
+# 3. Stop any remaining wireless child binaries cleanly
 if command -v slay >/dev/null 2>&1; then
     slay -f wireless_dio_supervisor_bin mhi2q-wireless-daemon wireless_runtime 2>/dev/null || true
+    sleep 1
 fi
 
 BT=/mnt/app/eso/bin/apps/btstack
@@ -530,9 +563,11 @@ fi
 for f in libcarplay_wireless_stock210.so libcarplay_wireless_apac.so libdio_receiver_bridge.so \
          mhi2q-wireless-daemon dio_owner_exec wireless_dio_supervisor_bin wireless_runtime \
          mhi2q_mdns_probe si_control_client wireless_dio_supervisor.sh wireless_si_runtime.sh \
-         wireless_wifi_sync.sh wireless_carplay.env disable_wireless; do
+         wireless_wifi_sync.sh wireless_carplay.env; do
     rm -f "$H/$f"
 done
+# Remove disable_wireless only at the very end after rc.local is restored and supervisor + children are dead
+rm -f "$H/disable_wireless"
 
 echo "=== [2/2] Running base CarPlay uninstaller ==="
 MP="${CARPLAY_MICROPYTHON:-}"
@@ -573,5 +608,5 @@ rm -f "$_test_st" "${_test_st}.carplay_wireless_stock"
 find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreIncredibleBash" -type d -name '__pycache__' -exec rm -rf {} +
 
 (cd "$OUT" && zip -qr luka-wireless-p5092-auto.zip install_wireless_MoreIncredibleBash uninstall_wireless_MoreIncredibleBash)
-echo "CRLF in new .sh: $(find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreIncredibleBash" -name '*.sh' -exec grep -l $'\r' {} + | wc -l)"
+echo "CRLF in new .sh: $({ find "$OUT/install_wireless_MoreIncredibleBash" "$OUT/uninstall_wireless_MoreIncredibleBash" -name '*.sh' -exec grep -l $'\r' {} + || true; } | wc -l)"
 ls -lh "$OUT/luka-wireless-p5092-auto.zip" "$OUT/install_wireless_MoreIncredibleBash/mod" "$OUT/uninstall_wireless_MoreIncredibleBash/mod"
