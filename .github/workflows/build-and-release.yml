@@ -163,6 +163,8 @@ jobs:
             export PATH=/usr/bin:/bin:/opt/cargo/bin:/opt/qnx650/host/linux/x86/usr/bin
             CC=arm-unknown-nto-qnx650eabi-gcc
             command -v "$CC" >/dev/null 2>&1 || CC=arm-unknown-nto-qnx6.5.0eabi-gcc
+            NM=arm-unknown-nto-qnx650eabi-nm
+            command -v "$NM" >/dev/null 2>&1 || NM=arm-unknown-nto-qnx6.5.0eabi-nm
 
             # 1. Rust wireless daemon (QNX ARMv7 via /opt/rust/qnx-cargo)
             cp -R /src/wireless /tmp/wbuild
@@ -176,18 +178,52 @@ jobs:
               echo "WARN: /opt/rust/qnx-cargo not found in toolchain image"
             fi
 
-            # 2. C wireless helpers & receiver bridge (QNX ARMv7)
+            # 2. C wireless helpers & receiver bridge (QNX ARMv7, matching build_owner_offline.py & receiver_bridge/build_offline.py)
             cd /tmp
-            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/dio_owner_exec.c -lsocket -o /tmp/dio_owner_exec
-            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/wireless_dio_supervisor.c -lsocket -o /tmp/wireless_dio_supervisor
-            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/wireless_runtime.c -lsocket -o /tmp/wireless_runtime
-            $CC -O2 -Wall -I/src/wireless/integration /src/wireless/integration/mdns_probe.c -lsocket -o /tmp/mhi2q_mdns_probe
+            $CC -std=c11 -Os -Wall -Wextra -Werror -DMHI2Q_REQUIRE_QUIESCE_ALWAYS \
+              -I/src/wireless/integration /src/wireless/integration/dio_owner_exec.c -lsocket -o /tmp/dio_owner_exec
+            $CC -std=c11 -Os -Wall -Wextra -Werror -DMHI2Q_REQUIRE_QUIESCE_ALWAYS \
+              -I/src/wireless/integration /src/wireless/integration/wireless_dio_supervisor.c -lsocket -o /tmp/wireless_dio_supervisor
+            $CC -std=c11 -Os -Wall -Wextra -Werror \
+              -I/src/wireless/integration /src/wireless/integration/wireless_runtime.c -lsocket -o /tmp/wireless_runtime
+            $CC -std=c11 -Os -Wall -Wextra -Werror \
+              -I/src/wireless/integration /src/wireless/integration/mdns_probe.c -lsocket -o /tmp/mhi2q_mdns_probe
             $CC -O2 -Wall -I/src/wireless/si /src/wireless/si/si_control_client.c /src/wireless/si/si_wire.c -lsocket -o /tmp/si_control_client
-            $CC -O2 -fPIC -shared -DRECEIVER_STOCK210=1 -I/src/wireless/receiver_bridge \
-              /src/wireless/receiver_bridge/bridge.c /src/wireless/receiver_bridge/now_playing.c \
-              /src/wireless/receiver_bridge/si_state.c /src/wireless/receiver_bridge/si_transport.c \
-              /src/wireless/receiver_bridge/si_location.c -lsocket \
+            $CC -std=c11 -fPIC -shared -Os -Wall -Wextra -Werror \
+              -DMHI2Q_CAPTURE_BRIDGE \
+              -DMHI2Q_BRIDGE_PRESTART \
+              -DMHI2Q_BRIDGE_DISPLAY_MODE=0 \
+              -DMHI2Q_CAPTURE_INTERFACE_NAME=\"uap0\" \
+              -DMHI2Q_BRIDGE_STOCK210 \
+              -DMHI2Q_BRIDGE_SI_TRANSPORT \
+              -DMHI2Q_BRIDGE_PROPERTY_HANDOFF \
+              -I/src/wireless/receiver_bridge \
+              /src/wireless/receiver_bridge/capture_probe.c \
+              /src/wireless/receiver_bridge/bridge.c \
+              /src/wireless/receiver_bridge/property_handoff.c \
+              /src/wireless/receiver_bridge/si_transport.c \
+              /src/wireless/receiver_bridge/now_playing.c \
+              /src/wireless/receiver_bridge/si_state.c \
+              /src/wireless/receiver_bridge/si_location.c \
+              -lsocket \
               -o /tmp/libdio_receiver_bridge.stock210.so
+            # Verify stock210 receiver bridge exports and no unresolved internal mhi2q_* symbols
+            UNDEF="$($NM -D --undefined-only /tmp/libdio_receiver_bridge.stock210.so)"
+            if grep -q " mhi2q_" <<< "$UNDEF"; then
+              echo "FAIL: unresolved internal mhi2q_* symbol in libdio_receiver_bridge.stock210.so" >&2
+              grep " mhi2q_" <<< "$UNDEF" >&2
+              exit 1
+            fi
+            DEF="$($NM -D --defined-only /tmp/libdio_receiver_bridge.stock210.so)"
+            for sym in kill bind mhi2q_si_transport_install mhi2q_si_transport_initialized \
+                       mhi2q_now_playing_capture mhi2q_now_playing_submit \
+                       mhi2q_si_state_install mhi2q_si_location_install; do
+              if ! grep -q " ${sym}\$" <<< "$DEF"; then
+                echo "FAIL: missing required symbol ${sym} in libdio_receiver_bridge.stock210.so" >&2
+                exit 1
+              fi
+            done
+            echo "Verified libdio_receiver_bridge.stock210.so symbols OK"
             cp /tmp/dio_owner_exec /tmp/wireless_dio_supervisor /tmp/wireless_runtime \
                /tmp/mhi2q_mdns_probe /tmp/si_control_client /tmp/libdio_receiver_bridge.stock210.so \
                /src/build/auto-out/wireless-kit/hooks/
@@ -217,6 +253,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
             TAG="${{ inputs.release_tag }}"
           fi
+          TAG="$(printf '%s' "$TAG" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
           TAG="${TAG//\//-}"
           cp build/install_unprotected.zip "dist/mib2q-carplay-clean-${TAG}.zip"
           (cd build/install_unprotected && zip -qr "../../dist/mib2q-carplay-uninstall-${TAG}.zip" uninstall_MoreIncredibleBash)
@@ -239,11 +276,15 @@ jobs:
       - name: Determine release tag
         id: rel
         run: |
+          RAW_TAG=""
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+            RAW_TAG="${GITHUB_REF_NAME}"
           elif [ -n "${{ inputs.release_tag }}" ]; then
-            echo "tag=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+            RAW_TAG="${{ inputs.release_tag }}"
+          fi
+          CLEAN_TAG="$(printf '%s' "$RAW_TAG" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          if [ -n "$CLEAN_TAG" ]; then
+            echo "tag=${CLEAN_TAG}" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
