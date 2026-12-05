@@ -1,7 +1,5 @@
 #!/bin/sh
 # Bootstrap/mDNS only. SI owns every media child and its watchdog.
-PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin:${PATH:-}
-export PATH
 H=${H:-/mnt/app/root/hooks}
 export H
 CP_ENV=${MHI2Q_CP_ENV_FILE:-${MHI2Q_CP_CONFIG:-$H/wireless_carplay.env}}
