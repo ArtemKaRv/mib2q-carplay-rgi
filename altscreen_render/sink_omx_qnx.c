@@ -849,12 +849,17 @@ static void _DestroyPresent(ScreenSink *me) {
     me->presentWidth = me->presentHeight = 0;
 }
 
-/* Only the serialized decode worker starts/stops the loader. Publish readiness
- * after the synchronous PRISM swap, never merely because the surface exists. */
+/* The PRISM waiting step is removed: screen_egl_present_start_loader is a
+ * no-op that posts nothing to plane 99. Do NOT publish loaderReady here —
+ * otherwise Java (AltScreenModule) would switch the Virtual Cockpit to plane 99
+ * before the first decoded video frame exists (exposing an unswapped surface on
+ * cold start or a stale frame from the previous session on reconnect). The
+ * cluster stays on the stock display until ALTEVT_VIDEO_ON fires on the first
+ * real decoded frame. */
 static int _StartLoader(ScreenSink *me) {
     int rc = screen_egl_present_start_loader(me->present);
     pthread_mutex_lock(&me->lock);
-    me->loaderReady = rc == 0;
+    me->loaderReady = 0;
     pthread_mutex_unlock(&me->lock);
     return rc;
 }

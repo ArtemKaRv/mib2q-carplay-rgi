@@ -1,5 +1,14 @@
 # Cluster Loader
 
+> **⚠️ REMOVED IN THIS TREE.** The PRISM waiting step has been removed from
+> `screen_egl_present.c`: `screen_egl_present_start_loader()` is a no-op that
+> posts no frames and starts no thread, PRISM shaders/textures are no longer
+> compiled or uploaded at EGL startup, the 30 fps waiting draw and 700 ms
+> Apple-flight transition no longer exist, and `LOADER_READY` is not asserted
+> while waiting so the cluster stays on the stock display until the first
+> decoded video frame triggers `VIDEO_ON` on plane 99. Everything below is
+> retained as the historical design reference.
+
 *The CarPlay cluster waiting animation: PRISM, a glass Apple lit by moving spectral light, drawn by `altscreen_render` until the first decoded picture arrives.*
 
 ---

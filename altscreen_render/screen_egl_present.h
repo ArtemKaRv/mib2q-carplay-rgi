@@ -8,8 +8,9 @@
 typedef struct screen_egl_present screen_egl_present_t;
 
 /* Create the managed RGBA8888 cluster output immediately, before an RTSP/OMX
- * session exists. The presenter owns a local 30-fps PRISM waiting loader;
- * decoder-native Qualcomm 32m sources are attached later. */
+ * session exists. The PRISM waiting loader is removed: nothing is posted until
+ * the first decoded picture; decoder-native Qualcomm 32m sources are attached
+ * later. */
 screen_egl_present_t *screen_egl_present_create_output(int width, int height,
                                                        volatile int *view_area_mode,
                                                        volatile int *layout_style);
@@ -19,18 +20,16 @@ screen_egl_present_t *screen_egl_present_create_output(int width, int height,
 int screen_egl_present_attach_sources(screen_egl_present_t *p,
                                       unsigned int source_count);
 
-/* Loader lifecycle. start is idempotent; stop joins the loader thread and
- * guarantees it no longer draws or posts the output window. */
+/* Loader lifecycle retained for sink plumbing: start is a success no-op (the
+ * PRISM waiting step is removed; it posts nothing and starts no thread), stop
+ * and the hold helpers degrade to inert early-returns. */
 int  screen_egl_present_start_loader(screen_egl_present_t *p);
 void screen_egl_present_stop_loader(screen_egl_present_t *p);
-/* Called only by the presentation worker, including static-frame timer ticks. */
+/* Always 0 since the PRISM removal; kept for the sink's recycle gate. */
 int screen_egl_present_transition_active(screen_egl_present_t *p);
-/* During OMX startup/first-IDR wait, reduce only PRISM draw cadence to 15 Hz.
- * Direct decoded-video presentation never uses this budget. */
+/* Inert since the PRISM removal (no loader thread to pace). */
 void screen_egl_present_set_stream_pending(screen_egl_present_t *p, int pending);
-/* Remaining milliseconds in the minimum PRISM loader display window (0 when
- * expired or inactive). Used by the presenter queue to hold the newest decoded
- * frame without starving OMX buffers or losing a static initial map frame. */
+/* Always 0 since the PRISM removal: no minimum loader display window exists. */
 long screen_egl_present_loader_hold_remaining_ms(screen_egl_present_t *p);
 
 void *screen_egl_present_source_pointer(screen_egl_present_t *p,
@@ -38,8 +37,7 @@ void *screen_egl_present_source_pointer(screen_egl_present_t *p,
 unsigned int screen_egl_present_source_capacity(screen_egl_present_t *p,
                                                  unsigned int index);
 
-/* Stop/join the waiting loader, fly through the Apple for 700 ms, then draw
- * decoded 32m buffers directly through
+/* Draw decoded 32m buffers directly through
  * the Adreno external-image sampler into
  * the RGBA cluster window.  The call completes GPU reads before returning, so
  * the presentation worker may safely recycle that exact OMX output buffer.
