@@ -667,8 +667,23 @@ if [ -z "$PASS" ]; then
         PASS="$OLD_PASS"
         PASS_SRC="existing-env"
     else
-        PASS="11-qq-AA"
-        PASS_SRC="default-fallback"
+        # No verifiable password and no valid previous one: generate a random
+        # 20-char hex passphrase (~80 bits from /dev/urandom). Never fall back
+        # to a hardcoded/public PSK.
+        PASS=$(od -An -v -N 10 -t x1 /dev/urandom 2>/dev/null | tr -d ' \n')
+        if [ "${#PASS}" -lt 8 ]; then
+            # Degraded entropy (no readable urandom): re-hash time + PID.
+            _seed="$(date +%s 2>/dev/null)$$"
+            PASS=$(printf '%s' "$_seed" | od -An -v -t x1 2>/dev/null | tr -d ' \n')
+        fi
+        if [ "${#PASS}" -lt 8 ]; then
+            # Last resort (no od): epoch+PID digits; still not a published constant.
+            PASS="$(date +%s 2>/dev/null)$$"
+        fi
+        if [ "${#PASS}" -lt 8 ]; then
+            echo "  WARN: could not generate a random passphrase; leaving PASS empty"
+        fi
+        PASS_SRC="random-fallback"
     fi
 fi
 AP_IP=$(ifconfig uap0 2>/dev/null | awk '/inet /{print $2; exit}')
