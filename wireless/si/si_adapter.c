@@ -550,15 +550,6 @@ static void *worker_main(void *arg) {
     ssize_t bytes=read(random,&epoch,sizeof(epoch)); close(random);
     if (bytes!=sizeof(epoch) || !epoch) goto disabled;
     si_control_init(epoch,&si_native_operations);
-    {
-        struct si_transport_policy pol={1,1,1,0};
-        const char *v;
-        if ((v=getenv("MHI2Q_CP_ALLOW_USB")) && v[0]=='0') pol.usb_allowed=0;
-        if ((v=getenv("MHI2Q_CP_ALLOW_WIRELESS")) && v[0]=='0') pol.wireless_allowed=0;
-        if ((v=getenv("MHI2Q_CP_AUTO_CONNECT")) && v[0]=='0') pol.auto_connect=0;
-        si_control_set_policy(&pol);
-        (void)si_control_reap_orphan_dio(NULL);
-    }
 #endif
     if (g_cfg.track_jobs) {
         memcpy(g_noop_vtable, (const void *)(uintptr_t)(SI_VA_JOB_VTABLE - 8), sizeof(g_noop_vtable));

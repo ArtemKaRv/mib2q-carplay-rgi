@@ -387,16 +387,11 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
     let mut decoder = FrameDecoder::default();
     let mut link = BridgeLink::default();
     let mut machine: Option<control::ControlMachine<A>> = None;
-    let mut current_peer: Option<receiver_control::PeerIdentity> = None;
+    let mut current_peer = None;
     let mut csm_reader = control::CsmReader::default();
 
     let mut pending_starts = VecDeque::new();
     let mut recovery = recovery::Recovery::default();
-    if let Ok(initial_peer) = std::env::var("MHI2Q_CP_INITIAL_PEER") {
-        if !initial_peer.is_empty() {
-            recovery.seed_existing_peer(initial_peer, time_ms());
-        }
-    }
     #[cfg(target_os = "nto")]
     let mut connector = carplay_control::ConnectorSlot::default();
     let mut buf = [0u8; 4096];
@@ -419,19 +414,7 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
                     }
                     link.handle(frame, time_ms());
                     if link.generation() != old_generation {
-                        let rfcomm_scheduled = match (old_generation, link.generation(), &current_peer) {
-                            (Some(old_gen), None, Some(prev_peer)) => {
-                                let scheduled = recovery.rfcomm_lost(old_gen, prev_peer.key.clone(), time_ms());
-                                if scheduled {
-                                    eprintln!("[wireless-recovery] rfcomm lost gen={old_gen} peer={}; scheduling bounded reconnect", prev_peer.key);
-                                }
-                                scheduled
-                            }
-                            _ => false,
-                        };
-                        if !rfcomm_scheduled {
-                            recovery.reset(link.generation());
-                        }
+                        recovery.reset(link.generation());
                         receiver.reset()?;
                         current_peer = peer;
                         receiver.set_peer(current_peer.clone())?;
@@ -547,11 +530,6 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
             {
                 connector.probe(config.clone(), peer.key.clone(), generation);
             }
-        }
-        if let Some(peer_key) = recovery.rfcomm_reconnect_due(time_ms()) {
-            eprintln!("[wireless-recovery] rfcomm reconnect window due for peer={peer_key}");
-            #[cfg(target_os = "nto")]
-            connector.probe(config.clone(), peer_key, 0);
         }
         while let Some(frame) = link.next_outbound() {
             stream.write_all(&frame.encode()?)?;

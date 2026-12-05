@@ -5,7 +5,6 @@ export H
 CP_ENV=${MHI2Q_CP_ENV_FILE:-${MHI2Q_CP_CONFIG:-$H/wireless_carplay.env}}
 [ -r "$CP_ENV" ] || exit 78
 . "$CP_ENV" || exit 78
-[ -r "$H/wireless_wifi_sync.sh" ] && { . "$H/wireless_wifi_sync.sh"; sync_live_wifi; }
 unset LD_PRELOAD
 IPL_CONFIG_DIR=${IPL_CONFIG_DIR:-/etc/eso/production}
 IPL_CONFIG_DIR_DIO_MANAGER=${IPL_CONFIG_DIR_DIO_MANAGER:-$IPL_CONFIG_DIR}

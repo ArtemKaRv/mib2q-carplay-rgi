@@ -368,7 +368,7 @@ patch_pf() {
         src=/mnt/system/etc/$profile
         [ -f "$src" ] || continue
         seen=$((seen+1))
-        if grep -q '^pass in quick on carplay0 proto tcp .* 6030:6032,' "$src"; then echo "  pf $profile already widened"; continue; fi
+        if grep -q ' 6030:6032,' "$src"; then echo "  pf $profile already widened"; continue; fi
         tmp=$src.carplay-new.$$; : > "$tmp"; hits=0
         while IFS= read -r line || [ -n "$line" ]; do
             case $line in 'pass in quick on carplay0 proto tcp from any to any port {'*)
