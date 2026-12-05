@@ -20,6 +20,7 @@ enum {
     MHI2Q_RBR_NOW_PLAYING = 8, /* v3 SI only; u16 LE size + iAP2 CSM */
     MHI2Q_RBR_IAP2 = 9, /* v3 SI: u16 size + kind + u32 LE sequence + payload */
     MHI2Q_RBR_IAP2_POLL = 10, /* v3 SI: u32 ACK; reply u32 sequence/u16 size/CSM */
+    MHI2Q_RBR_IAP2_TUNNEL = 11, /* v3 SI: u64 cookie + raw link bytes */
     MHI2Q_RBR_ID_MAX = 252,
     MHI2Q_RBR_OK = 0,
     MHI2Q_RBR_NOT_READY = 1,
@@ -74,7 +75,7 @@ static inline int mhi2q_rbr_decode_request(
          bytes[5] != MHI2Q_RBR_WIRED_DRAIN && bytes[5] != MHI2Q_RBR_IDENTITY &&
          bytes[5] != MHI2Q_RBR_STATUS && bytes[5] != MHI2Q_RBR_HEALTH &&
          bytes[5] != MHI2Q_RBR_NOW_PLAYING && bytes[5] != MHI2Q_RBR_IAP2 &&
-         bytes[5] != MHI2Q_RBR_IAP2_POLL) ||
+         bytes[5] != MHI2Q_RBR_IAP2_POLL && bytes[5] != MHI2Q_RBR_IAP2_TUNNEL) ||
         bytes[6] != 0 || bytes[7] != 0 ||
         bytes[14] != 0 || bytes[15] != 0)
         return -1;

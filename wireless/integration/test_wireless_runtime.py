@@ -38,6 +38,8 @@ from pathlib import Path
 root=Path(os.environ['FAKE_ROOT']); mode=Path(sys.argv[0]).name
 def log(text):
  with (root/'events').open('a') as f: f.write(text+'\\n')
+if mode=='daemon' and sys.argv[1:]==['--clear-ie']:
+ log('daemon clear IE'); sys.exit(0)
 if mode=='probe':
  if os.environ.get('HANG_PROBE'):
   signal.signal(signal.SIGTERM,signal.SIG_IGN)
@@ -167,6 +169,8 @@ while True: time.sleep(.1)
             # The live native DIO owns discovery at shutdown; our runtime must
             # preserve that responder, even though bootstrap has exited.
             assert p.returncode==1 and events().count('daemon stop')==1
+            assert events().count('daemon clear IE')==1
+            assert events().index('daemon stop') < events().index('daemon clear IE')
             os.kill(int((root/'mdns.pid').read_text()),signal.SIGTERM)
             wait_for(lambda: events().count('mdns stop')==2)
     print('runtime ASan/UBSan: ready ordering, wired suspension/discovery recovery, external adoption, exclusive owner, busy DIO preservation, IPC loss, crash, probe deadline and cleanup passed')

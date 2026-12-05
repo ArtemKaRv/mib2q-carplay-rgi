@@ -1265,6 +1265,7 @@ HOOK_EXPORT int mhi2q_wireless_iap2_receive(unsigned kind,const uint8_t *data,si
         pthread_mutex_unlock(&semantic_tx);
         if(already){
             notify_transport_recv_reset();
+            semantic_location=0;
             pthread_mutex_lock(&semantic_tx);semantic_head=semantic_count=0;pthread_mutex_unlock(&semantic_tx);
             notify_state(HOOK_EVENT_RESYNC,NULL);
             uint8_t request[144];size_t length=iap2_build_now_playing_start(request,sizeof(request));
@@ -1285,12 +1286,15 @@ HOOK_EXPORT int mhi2q_wireless_iap2_receive(unsigned kind,const uint8_t *data,si
         pthread_mutex_lock(&semantic_tx);semantic_active=1;semantic_head=semantic_count=0;pthread_mutex_unlock(&semantic_tx);
         handle_state_messages(IAP2_MSG_IDENTIFY_ACCEPTED);
         handle_state_messages(IAP2_MSG_AUTH_SUCCESS);
+        uint8_t request[144];size_t length=iap2_build_now_playing_start(request,sizeof(request));
+        if(length)(void)hook_inject_message(0x5000,request,length);
         /* Route subscription must not depend on an incidental GPS packet. */
         notify_transport_send(IAP2_MSG_LOCATION_INFO);result=1;
     } else if(semantic_active&&kind==CP_IAP2_CONTROL) {
         iap2_frame_t frame;
         if(!iap2_validate_frame(data,size)||read_be16(data+2)!=size||!iap2_find_frame(data,size,&frame))goto done;
         switch(frame.msgid) {
+        case IAP2_MSG_CALL_STATE_UPDATE: case IAP2_MSG_COMMUNICATION_UPDATE: case 0x4171: case 0xae01:
         case 0x5201:case 0x5202:case 0x5204:case 0xa100:case 0xa102:case 0xfffa:case 0xfffc:break;
         default:goto done;
         }

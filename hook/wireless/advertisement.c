@@ -5,6 +5,7 @@
 #include "wireless_hook.h"
 #include "stock210_abi.h"
 #include "advertisement.h"
+#include "media.h"
 #include "pairing.h"
 #include "audio_stream.h"
 #include "../audio/buffered_wireless.h"
@@ -103,7 +104,10 @@ void cp_advertisement_info(void *session,void *info)
     if(!audio || cf.type(audio)!=cf.array_type())goto failed;
     if(cp_wireless_audio_enabled()) {
         codecs=cp_audio_codec_formats();
-        LOG_INFO(LOG_MODULE,"wireless audio codecs=%#llx",(unsigned long long)codecs);
+        LOG_WARN(LOG_MODULE,"wireless audio codecs=%#llx (alt=%d rtcp=%s)",
+                 (unsigned long long)codecs,
+                 cp_media_alt_available(),
+                 getenv("MHI2Q_CP_MAINHIGH_RTCP") ? getenv("MHI2Q_CP_MAINHIGH_RTCP") : "0");
         /* Wireless main-media needs AAC-LC independently of the voice codec.
          * A linked symbol or a format string is not an available decoder. */
         if(!(codecs&CP_AUDIO_AAC))goto failed;

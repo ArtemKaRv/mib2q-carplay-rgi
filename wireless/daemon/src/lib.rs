@@ -17,6 +17,7 @@ pub mod si_control;
 #[cfg(all(feature = "software-mfi-test", unix, not(target_os = "nto")))]
 pub mod software_mfi_test;
 pub mod wifi_ie;
+pub mod wifi_iap2;
 
 use iap2_link::{CONTROL_SESSION_ID, Event, LinkConfig, LinkEngine, LinkState};
 use std::collections::VecDeque;
@@ -185,6 +186,12 @@ impl BridgeLink {
         self.drain_engine();
     }
 
+    fn limit_incoming_packet(&mut self, limit: u16) {
+        if let Some(engine) = &mut self.engine {
+            engine.lsp.max_len = limit;
+        }
+    }
+
     pub fn advance(&mut self, now_ms: u64) {
         if let Some(engine) = &mut self.engine {
             engine.advance_time(now_ms);
@@ -280,7 +287,15 @@ fn publish_peer_name<A: control::AuthProvider>(
             receiver.identification(generation,identify)?;
         }
         while let Some(frame)=control.take_semantic() {
-            if let Some(generation)=generation { receiver.semantic(generation,1,frame)?; }
+            if let Some(generation)=generation {
+                if let Err(error) = receiver.semantic(generation,1,frame) {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        eprintln!("[bridge] semantic control backlog full; dropping frame");
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
         }
         // Metadata stays off the link timer thread. The receiver worker
         // rechecks native SI identity before forwarding the raw CSM frame.
@@ -315,10 +330,26 @@ fn complete_receiver_starts(
         /* Only authenticated control can start a receiver. Worker also checks
          * the native SI admission before accepting any transfer payload. */
         if let Some(generation)=link.generation() {
-            let (forward,replies)=link.transfers.accept(&frame);
-            if forward {receiver.semantic(generation,2,frame)?;}
+            let (forward,mut replies)=link.transfers.accept(&frame);
+            if forward {
+                let id = frame[0];
+                if let Err(error) = receiver.semantic(generation,2,frame) {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        link.transfers.cancel(id);
+                        replies.retain(|reply| reply[0] != id);
+                        replies.push([id, 2]);
+                        eprintln!("[bridge] semantic file backlog full; cancelling transfer");
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
             for reply in replies {
-                if let Some(engine)=&mut link.engine {engine.send(iap2_link::FILE_TRANSFER_SESSION_ID,reply.to_vec(),now_ms);}
+                if let Some(engine) = &mut link.engine {
+                    if let Some(session) = engine.file_transfer_session() {
+                        engine.send(session, reply.to_vec(), now_ms);
+                    }
+                }
             }
             link.drain_engine();
         }
@@ -335,7 +366,11 @@ fn complete_receiver_starts(
         let id = match result {
             Ok(id) => id,
             Err(error) => {
-                recovery.started(generation, false, now_ms);
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    recovery.admission_busy(generation, now_ms);
+                } else {
+                    recovery.started(generation, false, now_ms);
+                }
                 eprintln!("[receiver-control] START generation {generation}: {error}");
                 continue;
             }
@@ -512,9 +547,13 @@ pub fn serve_stream_with_receiver<S: Read + Write, A: control::AuthProvider>(
                 connector.reset();
             }
         }
+        let available = machine.as_ref().is_some_and(|m| m.wireless_available());
+        if let Some((generation, reply)) = recovery.retry_admission(time_ms(), available) {
+            receiver.start(generation)?;
+            pending_starts.push_back((generation, reply));
+        }
         #[cfg(target_os = "nto")]
         {
-            let available = machine.as_ref().is_some_and(|m| m.wireless_available());
             if !available {
                 connector.reset();
                 recovery.probe_cancelled();

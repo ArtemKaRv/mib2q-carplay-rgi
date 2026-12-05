@@ -33,10 +33,47 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULT_INPUT = REPO / "deploy/smartphone_integrator/smartphone_integrator"
 DEFAULT_OUTDIR = REPO / "build/si-wireless-stage1"
 
-INPUT_SHA256 = "606236a81c7c4dafda6fdd08fe6eb27c43252796784da25d9760a7d552ee2af3"
-INPUT_SIZE = 802798
+# Target-specific pinned re-arm SI metadata (default: US P5087 / MU1316).
+TARGETS = {
+    "p5087": {
+        "input_sha256": "606236a81c7c4dafda6fdd08fe6eb27c43252796784da25d9760a7d552ee2af3",
+        "input_size": 802798,
+        "rearm_file_off": 0x7FDB4,
+        "rw_load": (0xBCA24, 0x1BDA24),
+        "hooks": {"prepare": 0x1800B0, "cleanup": 0x17FC48, "job": 0x128DBC,
+                  "connect": 0x165390, "carplay_device": 0x169518},
+        "job_alloc": 0x1293D8,
+        "job_enqueue": 0x13F4F4,
+        "guard_stage1": (0x1293D8, 0x13F4F4, 0x128978, 0x180944, 0x16635C, 0x180704,
+                         0x129050, 0x1BF248, 0x13F2B4, 0x13F32C),
+        "guard_stage2": (0x16EEF4, 0x16EC90, 0x169984, 0x169850, 0x1698D0, 0x183678,
+                         0x165198, 0x17F2B8, 0x12584C, 0x165390),
+    },
+    "p5092": {
+        "input_sha256": "4115c34a4ad4162b75a6cc5ad161b68fd3de490a675f9e1e3210cbe56be6f074",
+        "input_size": 802774,
+        "rearm_file_off": 0x7FDA4,
+        "rw_load": (0xBCA0C, 0x1BDA0C),
+        "hooks": {"prepare": 0x1800A0, "cleanup": 0x17FC38, "job": 0x12C46C,
+                  "connect": 0x165380, "carplay_device": 0x169508},
+        "job_alloc": 0x12CA88,
+        "job_enqueue": 0x13F4E4,
+        "guard_stage1": (0x12CA88, 0x13F4E4, 0x12BC34, 0x180934, 0x16634C, 0x1806F4,
+                         0x12C700, 0x1BF530, 0x13F2A4, 0x13F31C),
+        "guard_stage2": (0x16EEE4, 0x16EC80, 0x169974, 0x169840, 0x1698C0, 0x183668,
+                         0x165188, 0x17F2A8, 0x12DC18, 0x165380),
+    },
+}
+
+INPUT_SHA256 = TARGETS["p5087"]["input_sha256"]
+INPUT_SIZE = TARGETS["p5087"]["input_size"]
 IMAGE_BASE = 0x100000
-REARM_FILE_OFF = 0x7FDB4
+REARM_FILE_OFF = TARGETS["p5087"]["rearm_file_off"]
+RW_LOAD = TARGETS["p5087"]["rw_load"]
+JOB_ALLOC_VA = TARGETS["p5087"]["job_alloc"]
+JOB_ENQUEUE_VA = TARGETS["p5087"]["job_enqueue"]
+GUARD_STAGE1_VAS = TARGETS["p5087"]["guard_stage1"]
+GUARD_STAGE2_VAS = TARGETS["p5087"]["guard_stage2"]
 REARM_NEW = bytes.fromhex("2e3309e0")
 
 E_PHOFF_OFF = 0x1C
@@ -55,18 +92,20 @@ HOOKS = {
     "job": {"va": 0x128DBC, "slot": SLOT_JOB, "slot_id": 3},
 }
 
-# exact displaced prologues (12 bytes each), read from the pinned image
-EXPECTED_PROLOGUES = {
-    0x1800B0: bytes.fromhex("f04f2de9286090e50050a0e1"),  # PUSH{R4-R11,LR}; LDR R6,[R0,#0x28]; MOV R5,R0
-    0x17FC48: bytes.fromhex("f04f2de9286090e50040a0e1"),  # PUSH{R4-R11,LR}; LDR R6,[R0,#0x28]; MOV R4,R0
-    0x128DBC: bytes.fromhex("10402de90040a0e1080090e5"),  # PUSH{R4,LR}; MOV R4,R0; LDR R0,[R0,#8]
-    0x165390: bytes.fromhex("030052e370402de90240a0e1"),  # CMP R2,#3; PUSH{R4-R6,LR}; MOV R4,R2
-    0x169518: bytes.fromhex("000051e304402de50100a013"),  # CMP R1,#0; PUSH{R4}; MOVNE R0,#1
+# exact displaced prologues (12 bytes each), identical across P5087 and P5092
+EXPECTED_PROLOGUES_BY_NAME = {
+    "prepare":        bytes.fromhex("f04f2de9286090e50050a0e1"),  # PUSH{R4-R11,LR}; LDR R6,[R0,#0x28]; MOV R5,R0
+    "cleanup":        bytes.fromhex("f04f2de9286090e50040a0e1"),  # PUSH{R4-R11,LR}; LDR R6,[R0,#0x28]; MOV R4,R0
+    "job":            bytes.fromhex("10402de90040a0e1080090e5"),  # PUSH{R4,LR}; MOV R4,R0; LDR R0,[R0,#8]
+    "connect":        bytes.fromhex("030052e370402de90240a0e1"),  # CMP R2,#3; PUSH{R4-R6,LR}; MOV R4,R2
+    "carplay_device": bytes.fromhex("000051e304402de50100a013"),  # CMP R1,#0; PUSH{R4}; MOVNE R0,#1
 }
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--target", choices=sorted(TARGETS.keys()), default="p5087",
+                   help="firmware target profile (p5087=US MU1316, p5092=EU MU1329)")
     p.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     p.add_argument("--outdir", type=Path, default=DEFAULT_OUTDIR)
     p.add_argument("--apply", action="store_true", help="build the candidate")
@@ -212,7 +251,7 @@ def build_hook_job(slot_off: int, entry_va: int, hook_va: int, displaced: bytes,
 def check_prologue(name: str, h: dict, raw: bytes) -> bytes:
     off = h["va"] - IMAGE_BASE
     prologue = raw[off:off + 12]
-    expected = EXPECTED_PROLOGUES[h["va"]]
+    expected = EXPECTED_PROLOGUES_BY_NAME[name]
     if prologue != expected:
         raise AssertionError(f"{name}: prologue drifted: {prologue.hex()} != {expected.hex()}")
     for i in range(3):
@@ -274,7 +313,7 @@ def apply(args: argparse.Namespace) -> int:
 
     phdrs = [struct.unpack_from("<8I", raw, e_phoff + i * e_phentsize) for i in range(e_phnum)]
     rw_load = phdrs[4]
-    assert rw_load[1] == 0xBCA24 and rw_load[2] == 0x1BDA24, "unexpected RW segment layout"
+    assert (rw_load[1], rw_load[2]) == RW_LOAD, f"unexpected RW segment layout: {(hex(rw_load[1]), hex(rw_load[2]))} != {(hex(RW_LOAD[0]), hex(RW_LOAD[1]))}"
     assert rw_load[2] + rw_load[5] <= CAVE_VA, "cave VA collides with the image"
 
     displaced = {h["va"]: check_prologue(name, h, raw) for name, h in HOOKS.items()}
@@ -421,7 +460,7 @@ def apply(args: argparse.Namespace) -> int:
                                             if args.stage2 else "stage1 notification only; verdict ignored; original path"),
                          "job": "non-zero=consumed(dispatcher returns 0), 0=original"},
         },
-        "absolute_addresses": {"job_alloc": 0x1293D8, "job_enqueue": 0x13F4F4,
+        "absolute_addresses": {"job_alloc": JOB_ALLOC_VA, "job_enqueue": JOB_ENQUEUE_VA,
                                "controller_ao_id": "1, native queue verified on HU 2026-10-20"},
     }
     (outdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -435,16 +474,14 @@ def apply(args: argparse.Namespace) -> int:
     for h in HOOKS.values():
         off = h["va"] - IMAGE_BASE
         ranges.append((h["va"], bytes(out[off:off + 12])))
-    for va in (0x1293D8, 0x13F4F4, 0x128978, 0x180944, 0x16635C, 0x180704,
-               0x129050, 0x1BF248, 0x13F2B4, 0x13F32C):
+    for va in GUARD_STAGE1_VAS:
         # RW data has a different VA/file delta than text. In particular the
-        # NOOP vtable is at VA 0x1bf248, file offset 0xbe248.
+        # NOOP vtable is at VA 0x1bf248 (P5087) / 0x1bf530 (P5092).
         off = next(p[1] + va - p[2] for p in reordered
                    if p[0] == 1 and p[2] <= va and va + 32 <= p[2] + p[4])
         ranges.append((va, bytes(out[off:off + 32])))
     if args.stage2:
-        for va in (0x16EEF4, 0x16EC90, 0x169984, 0x169850, 0x1698D0, 0x183678,
-                   0x165198, 0x17F2B8, 0x12584C, 0x165390):
+        for va in GUARD_STAGE2_VAS:
             off = next(p[1] + va - p[2] for p in reordered
                        if p[0] == 1 and p[2] <= va and va + 32 <= p[2] + p[4])
             ranges.append((va, bytes(out[off:off + 32])))
@@ -480,10 +517,24 @@ def verify(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    global INPUT_SHA256, INPUT_SIZE, REARM_FILE_OFF, RW_LOAD
+    global JOB_ALLOC_VA, JOB_ENQUEUE_VA, GUARD_STAGE1_VAS, GUARD_STAGE2_VAS
     args = parse_args()
+    t = TARGETS[args.target]
+    INPUT_SHA256 = t["input_sha256"]
+    INPUT_SIZE = t["input_size"]
+    REARM_FILE_OFF = t["rearm_file_off"]
+    RW_LOAD = t["rw_load"]
+    JOB_ALLOC_VA = t["job_alloc"]
+    JOB_ENQUEUE_VA = t["job_enqueue"]
+    GUARD_STAGE1_VAS = t["guard_stage1"]
+    GUARD_STAGE2_VAS = t["guard_stage2"]
+    HOOKS["prepare"]["va"] = t["hooks"]["prepare"]
+    HOOKS["cleanup"]["va"] = t["hooks"]["cleanup"]
+    HOOKS["job"]["va"] = t["hooks"]["job"]
     if args.stage2:
-        HOOKS["connect"] = {"va": 0x165390, "slot": 24, "slot_id": 4}
-        HOOKS["carplay_device"] = {"va": 0x169518, "slot": 28, "slot_id": 5}
+        HOOKS["connect"] = {"va": t["hooks"]["connect"], "slot": 24, "slot_id": 4}
+        HOOKS["carplay_device"] = {"va": t["hooks"]["carplay_device"], "slot": 28, "slot_id": 5}
     if args.verify:
         return verify(args)
     if not args.apply:

@@ -16,7 +16,7 @@ static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
 static struct si_child_state queue[STATE_QUEUE],birth;
 static unsigned head,count,sequence,delivered_sequence;
-static int running;
+static int running,worker_dead;
 static uint32_t parent;
 static char endpoint[104];
 static uint32_t *object;
@@ -64,7 +64,10 @@ static void *worker(void *unused) {
             if((uint32_t)getppid()!=parent)break;
             result=exchange(&s);if(!result)break;usleep(100000);
         }
-        if(result){failed();return NULL;}
+        if(result){
+        pthread_mutex_lock(&mutex);worker_dead=1;pthread_mutex_unlock(&mutex);
+        failed();return NULL;
+    }
         pthread_mutex_lock(&mutex);head=(head+1)%STATE_QUEUE;--count;
         delivered_sequence=s.sequence;pthread_mutex_unlock(&mutex);
     }
@@ -73,7 +76,7 @@ static void terminal_barrier(unsigned target) {
     struct timespec start,now;
     if(clock_gettime(CLOCK_MONOTONIC,&start)){failed();return;}
     for(;;) {
-        pthread_mutex_lock(&mutex);int done=delivered_sequence>=target;pthread_mutex_unlock(&mutex);
+        pthread_mutex_lock(&mutex);int done=delivered_sequence>=target || worker_dead;pthread_mutex_unlock(&mutex);
         if(done)return;
         if(clock_gettime(CLOCK_MONOTONIC,&now)||
            (now.tv_sec-start.tv_sec)*1000+(now.tv_nsec-start.tv_nsec)/1000000>=7000) {

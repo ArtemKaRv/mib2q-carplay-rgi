@@ -5,6 +5,8 @@
 int cp_media_enabled(void);
 int cp_media_available(void);
 uint64_t cp_media_audio_format(void *jitter);
+int cp_media_mainhigh_native(void *jitter);
+void cp_media_mainhigh_clock(void *jitter,int reset);
 #ifdef MHI2Q_WIRELESS_ALT
 int cp_media_alt_available(void);
 int cp_media_alt_claim(void *session, uint64_t connection_id, uint8_t key[32]);
@@ -17,4 +19,5 @@ void cp_media_teardown(void *session, void *request, int reason);
 void cp_media_forget(void *owner);
 int cp_media_event_read(int fd, void *message, int *result);
 int cp_media_event_write(int fd, struct iovec **vectors, int *count, int *result);
+int cp_media_iap2_request(void *owner, void *message);
 #endif

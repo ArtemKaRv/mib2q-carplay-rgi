@@ -91,6 +91,7 @@ HOOK_EXPORT int RTPJitterBufferInit(void *jitter,int rate,int bpf,int latency)
     cp_audio_geometry geometry;
     struct stream *s=NULL;
     unsigned i;
+    unsigned playout_ms=latency<0?0:(unsigned)latency;
     int err;
     stream_mutation_lock();
     pthread_mutex_lock(&lock);
@@ -103,7 +104,12 @@ HOOK_EXPORT int RTPJitterBufferInit(void *jitter,int rate,int bpf,int latency)
     for(i=0;i<AUDIO_STREAMS;++i) if(!streams[i].jitter) { s=&streams[i]; break; }
     if(!s || stream_generation==UINT64_MAX || rate!=(int)geometry.rate || bpf!=(int)(geometry.channels*2)) err=kStateErr;
     else {
-        s->queue=cp_audio_queue_create(format,latency<0?0:(unsigned)latency);
+        /* MainHigh repair needs time for gap detection and the round trip.
+         * Leave the stock Opus call/Siri latency alone. */
+        const char *rtcp=getenv("MHI2Q_CP_MAINHIGH_RTCP");
+        if((format&CP_AUDIO_AAC) && rtcp && !strcmp(rtcp,"1") && playout_ms<150)
+            playout_ms=150;
+        s->queue=cp_audio_queue_create(format,playout_ms);
         if(!s->queue) err=kUnsupportedErr;
         else { s->format=format; s->geometry=geometry;s->generation=++stream_generation;s->jitter=jitter; }
     }
@@ -114,13 +120,17 @@ HOOK_EXPORT int RTPJitterBufferInit(void *jitter,int rate,int bpf,int latency)
         if(release) release(jitter);
     }
     stream_mutation_unlock();
-    LOG_INFO(LOG_MODULE,"compressed stream format=%#llx rate=%d bpf=%d status=%d",
-             (unsigned long long)format,rate,bpf,err);
+    LOG_WARN(LOG_MODULE,"compressed stream format=%#llx rate=%d bpf=%d playoutMs=%u status=%d",
+             (unsigned long long)format,rate,bpf,playout_ms,err);
     return err;
 }
 HOOK_EXPORT int RTPJitterBufferPutBusyNode(void *jitter,void *node)
 {
     typedef int (*fn)(void *,void *);
+    if(cp_media_mainhigh_native(jitter)){
+        fn real=(fn)dlsym(RTLD_NEXT,"RTPJitterBufferPutBusyNode");
+        return real?real(jitter,node):kUnsupportedErr;
+    }
     struct stream_ticket ticket=stream_capture(jitter);
     struct stream *s=stream_begin(ticket,&rx_lock);
     if(ticket.stream && !s)return kStateErr;
@@ -135,6 +145,12 @@ HOOK_EXPORT int RTPJitterBufferRead(void *jitter,void *buffer,size_t bytes)
 {
     typedef int (*fn)(void *,void *,size_t);
     int result;
+    if(cp_media_mainhigh_native(jitter)){
+        fn real=(fn)dlsym(RTLD_NEXT,"RTPJitterBufferRead");
+        result=real?real(jitter,buffer,bytes):kUnsupportedErr;
+        if(!result)cp_media_mainhigh_clock(jitter,0);
+        return result;
+    }
     struct stream_ticket ticket=stream_capture(jitter);
     struct stream *s=stream_begin(ticket,&rx_lock);
     if(s) {
@@ -157,6 +173,10 @@ HOOK_EXPORT void RTPJitterBufferFree(void *jitter)
     struct stream *s=find(jitter);
     pthread_mutex_unlock(&lock);
     if(s) {
+        cp_audio_queue_stats stats=cp_audio_queue_get_stats(s->queue);
+        LOG_WARN(LOG_MODULE,"wireless audio end format=%#llx underruns=%u gapFrames=%u latePackets=%u decodeErrors=%u",
+                 (unsigned long long)s->format, stats.underruns, stats.gap_frames,
+                 stats.late_packets, stats.decode_errors);
         cp_audio_queue_destroy(s->queue); cp_audio_codec_destroy(s->encoder);
     }
     fn real=(fn)dlsym(RTLD_NEXT,"RTPJitterBufferFree");
@@ -187,14 +207,21 @@ HOOK_EXPORT int RTPJitterBufferReset(void *jitter)
     }
     fn real=(fn)dlsym(RTLD_NEXT,"RTPJitterBufferReset");
     int result=real?real(jitter):kUnsupportedErr;
-    stream_mutation_unlock();return result;
+    stream_mutation_unlock();
+    if(!result)cp_media_mainhigh_clock(jitter,1);
+    return result;
 }
 int cp_wireless_audio_receive(void *jitter,uint32_t timestamp,const void *au,size_t length)
 {
+    static int rx_logged;
     int err=kStateErr;
     struct stream *s=stream_begin(stream_capture(jitter),&rx_lock);
     if(s) err=cp_audio_queue_put(s->queue,timestamp,au,length,now_ns());
     if(s)pthread_mutex_unlock(&rx_lock);
+    if(!rx_logged) {
+        rx_logged=1;
+        LOG_WARN(LOG_MODULE,"first wireless audio RX len=%zu stamp=%u err=%d",length,(unsigned)timestamp,err);
+    }
     return err;
 }
 int cp_wireless_audio_encode(void *jitter,uint32_t timestamp,const uint8_t *pcm_be,

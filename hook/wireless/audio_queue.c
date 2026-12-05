@@ -11,6 +11,8 @@ struct cp_audio_queue {
     unsigned count, latency_ms, started, have_input;
     uint64_t deadline;
     uint32_t cursor, input_end;
+    unsigned empty_frames;
+    cp_audio_queue_stats stats;
     unsigned pcm_frames, pcm_offset;
     uint32_t pcm_stamp;
     int16_t pcm[CP_AUDIO_SAMPLES_MAX];
@@ -39,7 +41,12 @@ void cp_audio_queue_reset(cp_audio_queue *q)
     if (!q) return;
     q->count=q->started=q->have_input=q->pcm_frames=q->pcm_offset=0;
     q->deadline=0;
+    q->empty_frames=0;
     cp_audio_codec_reset(q->codec);
+}
+cp_audio_queue_stats cp_audio_queue_get_stats(const cp_audio_queue *q)
+{
+    return q->stats;
 }
 static void pop(cp_audio_queue *q)
 {
@@ -53,7 +60,10 @@ int cp_audio_queue_put(cp_audio_queue *q,uint32_t timestamp,const void *au,
 {
     unsigned i;
     if (!q || !au || !length || length>CP_AUDIO_AU_MAX) return -1;
-    if (q->started && distance(timestamp+q->geometry.frames,q->cursor)<=0) return 0;
+    if (q->started && distance(timestamp+q->geometry.frames,q->cursor)<=0) {
+        ++q->stats.late_packets;
+        return 0;
+    }
     if (q->have_input && distance(timestamp+q->geometry.frames,q->input_end)<=0) return 0;
     for (i=0;i<q->count;++i) if (q->au[q->order[i]].timestamp==timestamp) return 0;
     /* A bounded discontinuity/overflow recovery clears codec history too.
@@ -68,6 +78,19 @@ int cp_audio_queue_put(cp_audio_queue *q,uint32_t timestamp,const void *au,
     memcpy(q->au[slot].data,au,length); ++q->count;
     if (!q->deadline) q->deadline=now+(uint64_t)q->latency_ms*1000000u+1;
     return 0;
+}
+int cp_audio_queue_can_render(const cp_audio_queue *q,unsigned frames,
+                              unsigned reserve,uint64_t now)
+{
+    if(!q || (!q->started && (!q->count || now<q->deadline)))return 0;
+    uint32_t cursor=q->started?q->cursor:q->au[q->order[0]].timestamp;
+    uint32_t end=cursor;
+    if(q->pcm_offset<q->pcm_frames)end=q->pcm_stamp+q->pcm_frames;
+    if(q->count){
+        uint32_t queued=q->au[q->order[q->count-1]].timestamp+q->geometry.frames;
+        if(distance(queued,end)>0)end=queued;
+    }
+    return distance(end,cursor)>=(int32_t)(frames+reserve);
 }
 int cp_audio_queue_read(cp_audio_queue *q,int16_t *out,size_t samples,uint64_t now)
 {
@@ -92,26 +115,38 @@ int cp_audio_queue_read(cp_audio_queue *q,int16_t *out,size_t samples,uint64_t n
             }
             if(gap>0) {
                 n=(uint32_t)gap;if(n>remaining)n=(unsigned)remaining;
+                q->stats.gap_frames+=n;
                 q->cursor+=n;out+=n*channels;remaining-=n;continue;
             }
             if (n>remaining) n=(unsigned)remaining;
             memcpy(out,q->pcm+q->pcm_offset*channels,n*channels*sizeof(*out));
             q->pcm_offset+=n; q->cursor+=n;
         } else if (!q->count) {
-            /* Rebuffer without letting silence advance the source timeline. */
-            q->started=0; q->deadline=0; return 0;
+            /* Keep the AAC clock moving through one missing AU. A single late
+             * datagram should not trigger the full startup delay again. */
+            n=q->geometry.opus ? 0 : q->geometry.frames-q->empty_frames;
+            if(n>remaining)n=(unsigned)remaining;
+            q->stats.gap_frames+=n;
+            q->empty_frames+=n;
+            q->cursor+=n;
+            if(n==remaining)return 0;
+            ++q->stats.underruns;
+            q->started=0; q->deadline=0; q->empty_frames=0; return 0;
         } else {
             struct au *a=&q->au[q->order[0]];
             unsigned frames=0;
-            /* Never feed a retransmitted/overlapping AU to a predictive
-             * decoder after a later source timestamp. */
-            if(q->have_input && distance(a->timestamp,q->input_end)<0) { pop(q);continue; }
+            /* Preserve codec order by AU start time. Adjacent AUs can
+             * overlap on the RTP timeline; the PCM reader trims that overlap. */
+            if(q->have_input && distance(a->timestamp+q->geometry.frames,q->input_end)<=0) {
+                pop(q);continue;
+            }
             q->pcm_stamp=a->timestamp;
             q->have_input=1;q->input_end=a->timestamp+q->geometry.frames;
             int err=cp_audio_codec_decode(q->codec,a->data,a->length,q->pcm,
                                           CP_AUDIO_SAMPLES_MAX,&frames);
             pop(q);
             if(err || (frames && frames!=q->geometry.frames)) {
+                ++q->stats.decode_errors;
                 cp_audio_codec_reset(q->codec);continue;
             }
             /* The native AAC canary suppresses the first priming AU. An
@@ -119,6 +154,7 @@ int cp_audio_queue_read(cp_audio_queue *q,int16_t *out,size_t samples,uint64_t n
              * to the CURRENT AU, not to the suppressed predecessor. Keep
              * its own RTP timestamp; any missing interval stays silence. */
             q->pcm_frames=frames;q->pcm_offset=0;
+            if (frames && distance(q->pcm_stamp+frames,q->cursor)>0) q->empty_frames=0;
             continue;
         }
         out+=n*channels; remaining-=n;

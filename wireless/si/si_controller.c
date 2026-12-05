@@ -86,6 +86,16 @@ int si_control_submit(const struct si_request *r, unsigned *slot, struct si_repl
         reply->result=SI_STALE; pthread_mutex_unlock(&lock); return 0;
     }
     if (daemon==8) for (unsigned i=0;i<8;++i) if (!control.daemons[i].epoch) { daemon=i; break; }
+    if (daemon==8 && r->operation==SI_HELLO) {
+        /* Recycle an inactive historic daemon slot so >8 daemon restarts in a
+         * single boot never permanently wedge SI_HELLO with SI_BUSY. */
+        for (unsigned i=0;i<8;++i) {
+            if (control.daemons[i].epoch!=control.daemon_epoch) {
+                control.daemons[i].epoch=0; control.daemons[i].high=0;
+                daemon=i; break;
+            }
+        }
+    }
     if (daemon==8 || (control.daemons[daemon].epoch && r->request_id<=control.daemons[daemon].high)) {
         reply->result=daemon==8?SI_BUSY:SI_STALE; pthread_mutex_unlock(&lock); return 0;
     }
@@ -248,7 +258,9 @@ void si_control_execute(unsigned slot, void *ctx) {
     if (result==SI_OK && p && r.operation!=SI_UPSERT_PHONE) p->seen_ms=now_ms();
     uint32_t id=p?p->id:0;
     if (result==SI_OK && r.operation==SI_ACTIVATE) {
-        if (!p->present || p->removing || control.wired_pending) result=SI_UNAVAILABLE;
+        struct phone *owner=phone_by_id(control.active);
+        if (!p->present || p->removing) result=SI_UNAVAILABLE;
+        else if (control.wired_pending || (control.native.app==-1 && owner && owner->child)) result=SI_BUSY;
         else if (control.native.app!=-1 && control.native.device!=id) result=SI_BUSY;
         else if (control.active==id && p->session) {
             if (r.session_generation && r.session_generation!=p->session) result=SI_STALE;

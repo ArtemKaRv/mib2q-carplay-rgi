@@ -10,6 +10,7 @@ enum Stage {
     Streaming,
     Draining,
     Blocked,
+    AwaitAdmission,
     AwaitPeer,
 }
 
@@ -66,10 +67,16 @@ impl Recovery {
         if self.generation != Some(generation) {
             return false;
         }
+        if self.stage == Stage::AwaitAdmission {
+            // The phone is waiting for 4301 and may still be off this AP.
+            // Retry the SI admission directly once the USB owner releases it.
+            return false;
+        }
         let next = match phase {
             ReceiverPhase::Streaming => Stage::Streaming,
             ReceiverPhase::Draining => Stage::Draining,
             ReceiverPhase::Blocked => Stage::Blocked,
+            ReceiverPhase::Ended if self.stage == Stage::Blocked => Stage::AwaitAdmission,
             ReceiverPhase::Ended | ReceiverPhase::Restarted => Stage::AwaitPeer,
             _ => return false,
         };
@@ -77,6 +84,20 @@ impl Recovery {
         self.probing = false;
         self.due = now.saturating_add(1000);
         true // Cancel any old discovery/connect task on this native transition.
+    }
+    pub fn admission_busy(&mut self, generation: u32, now: u64) {
+        if self.generation == Some(generation) && self.stage == Stage::Starting {
+            self.stage = Stage::AwaitAdmission;
+            self.due = now.saturating_add(2000);
+        }
+    }
+    pub fn retry_admission(&mut self, now: u64, available: bool) -> Option<(u32, Vec<u8>)> {
+        if self.stage != Stage::AwaitAdmission || !available || now < self.due {
+            return None;
+        }
+        let retry = (self.generation?, self.template.clone()?);
+        self.stage = Stage::Starting;
+        Some(retry)
     }
     pub fn probe_due(&mut self, now: u64, available: bool) -> Option<u32> {
         if !available
@@ -112,6 +133,23 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_usb_admission_retries_before_phone_joins_wifi() {
+        let mut recovery = Recovery::default();
+        recovery.reset(Some(3));
+        assert!(recovery.offer(3, vec![1]));
+        recovery.admission_busy(3, 0);
+        assert!(!recovery.observe(3, ReceiverPhase::Blocked, 500));
+        assert_eq!(recovery.probe_due(2_000, true), None);
+        assert_eq!(recovery.retry_admission(1_999, true), None);
+        assert_eq!(recovery.retry_admission(2_000, false), None);
+        assert_eq!(recovery.retry_admission(2_000, true), Some((3, vec![1])));
+        recovery.admission_busy(3, 2_001);
+        assert!(!recovery.observe(3, ReceiverPhase::Ended, 2_100));
+        assert_eq!(recovery.retry_admission(4_001, true), Some((3, vec![1])));
+        recovery.started(3, true, 4_002);
+        assert_eq!(recovery.retry_admission(6_002, true), None);
+    }
     #[test]
     fn unchanged_bt_waits_for_native_end_then_same_peer_probe() {
         let mut r = Recovery::default();
@@ -164,6 +202,7 @@ mod tests {
         assert!(!r.offer(1, vec![2]));
         assert_eq!(r.probe_due(999999, true), None);
         r.observe(1, ReceiverPhase::Ended, 1000);
-        assert_eq!(r.probe_due(2000, true), Some(1));
+        assert_eq!(r.probe_due(2000, true), None);
+        assert_eq!(r.retry_admission(2000, true), Some((1, vec![2])));
     }
 }

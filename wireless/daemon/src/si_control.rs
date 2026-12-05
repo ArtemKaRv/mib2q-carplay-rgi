@@ -173,6 +173,8 @@ impl Client {
                             error.kind(),
                             io::ErrorKind::TimedOut
                                 | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::NotFound
+                                | io::ErrorKind::ConnectionRefused
                                 | io::ErrorKind::UnexpectedEof
                                 | io::ErrorKind::ConnectionReset
                                 | io::ErrorKind::BrokenPipe
@@ -239,6 +241,8 @@ pub struct SiReceiverControl {
     binding: Option<Binding>,
     feature_link: Option<u32>,
     startup_wait: Duration,
+    last_semantic_ok: Option<Instant>,
+    bridge_unhealthy_since: Option<Instant>,
 }
 impl SiReceiverControl {
     pub fn new(path: impl AsRef<Path>, airplay_port: u32) -> io::Result<Self> {
@@ -249,6 +253,8 @@ impl SiReceiverControl {
             binding: None,
             feature_link: None,
             startup_wait: startup_wait(std::env::var("MHI2Q_CP_SI_STARTUP_WAIT_MS").ok().as_deref())?,
+            last_semantic_ok: None,
+            bridge_unhealthy_since: None,
         })
     }
     fn snapshot(&self, b: &Binding) -> io::Result<Reply> {
@@ -286,6 +292,8 @@ impl SiReceiverControl {
             draining: false,
             ready_at: Instant::now(),
         };
+        self.last_semantic_ok = None;
+        self.bridge_unhealthy_since = None;
         self.binding = Some(binding.clone());
         self.feature_link=Some(generation);
         self.receiver.bind_si(binding.epoch, binding.session);
@@ -323,12 +331,23 @@ impl SiReceiverControl {
     }
 }
 impl ReceiverControl for SiReceiverControl {
+    fn wifi_iap2_target(&mut self) -> Option<(&mut LoopbackReceiverControl, u32, u32)> {
+        let binding = self.binding.as_ref().filter(|b| !b.draining && b.child != 0)?;
+        Some((&mut self.receiver, binding.child, binding.link))
+    }
     fn semantic(&mut self,generation:u32,kind:u8,data:&[u8])->io::Result<()> {
-        let b=self.binding.as_ref().ok_or_else(||invalid("semantic input without admission"))?;
+        let b = self.binding.clone().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "semantic input awaiting SI admission")
+        })?;
         if generation==0||(kind!=0&&self.feature_link.unwrap_or(b.link)!=generation)||
            b.draining||self.peer.as_ref().is_none_or(|p|p.key!=b.peer.key){return Err(invalid("stale semantic peer/link"));}
-        let s=self.snapshot(b)?;
-        if s.app!=0||s.active_device!=b.device||s.child!=b.child{return Err(invalid("semantic child changed"));}
+        let need_snapshot = kind != 2
+            || self.last_semantic_ok.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        if need_snapshot {
+            let s=self.snapshot(&b)?;
+            if s.app!=0||s.active_device!=b.device||s.child!=b.child{return Err(invalid("semantic child changed"));}
+            self.last_semantic_ok = Some(Instant::now());
+        }
         // A fresh authenticated Identify may reattach iAP2 to retained IP
         // media. Never rewrite the immutable native child's SI birth link.
         self.receiver.semantic(b.link,kind,data)?;
@@ -390,9 +409,30 @@ impl ReceiverControl for SiReceiverControl {
         if peer.key == "bt:00:00:00:00:00:00" || peer.key == "bt:FF:FF:FF:FF:FF:FF" {
             return Err(invalid("invalid RFCOMM peer identity"));
         }
+        let old_session = self.binding.as_ref().map(|b| (b.epoch, b.session, b.link));
         let result = self.begin(generation, peer);
         if result.is_err() {
-            let _ = self.stop(generation);
+            if let Some(binding) = self.binding.clone() {
+                if !binding.draining && old_session != Some((binding.epoch, binding.session, binding.link)) {
+                    let _ = self.client.call(
+                        CANCEL,
+                        binding.epoch,
+                        binding.link,
+                        binding.session,
+                        &binding.peer,
+                    );
+                    let _ = self.client.call(
+                        REMOVE,
+                        binding.epoch,
+                        binding.link,
+                        binding.session,
+                        &binding.peer,
+                    );
+                    if let Some(b) = self.binding.as_mut() {
+                        b.draining = true;
+                    }
+                }
+            }
         }
         result
     }
@@ -404,6 +444,11 @@ impl ReceiverControl for SiReceiverControl {
             return Err(invalid("wrong SI receiver generation"));
         }
         let state = self.snapshot(&binding)?;
+        if state.app != -1 && (state.app != 0 || state.active_device != binding.device) {
+            // SI has taken over the old wireless session to start USB.
+            // Keep its snapshot for polling, and release only the daemon lease.
+            return Ok(());
+        }
         if binding.draining {
             if state.app == -1 && state.child == 0 {
                 self.binding = None;
@@ -420,16 +465,15 @@ impl ReceiverControl for SiReceiverControl {
         if state.app == 0 && state.active_device == binding.device && matches!(state.state, 3 | 5) {
             match self.receiver.stop(generation) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    // The receiver, rather than SI INITIALIZED alone, confirms
-                    // an active native media session that must survive BT loss.
-                    // Keep the correlated binding in the daemon-lifetime
-                    // worker. Bootstrap ownership ends, while HEALTH/native
-                    // cleanup continue even before RFCOMM comes back.
-                    // A new link cannot replace this native admission until
-                    // SI has reaped it; UPSERT keeps that gate authoritative.
+                    // Explicit MHI2Q_RBR_BUSY: the receiver confirms an active
+                    // native media session that must survive BT loss.
                     return Ok(());
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // Bridge unready/unreachable/inactive (NOT_READY, BAD_REQUEST,
+                    // refused): do not leave SI wedged in INITIALIZED; cancel cleanly.
+                    eprintln!("[si-control] stop probe non-busy ({error}); cancelling SI session");
+                }
                 Ok(()) => (),
             }
         }
@@ -515,10 +559,32 @@ impl ReceiverControl for SiReceiverControl {
             let current = self.binding.as_mut().unwrap();
             current.child = state.child;
             current.ready_at = Instant::now();
+            self.bridge_unhealthy_since = None;
+            self.receiver.bind_child(state.child);
             return Ok(ReceiverPhase::Restarted);
         }
-        self.receiver.check_health(binding.link)?;
-        let phase = self.receiver.observe(binding.link)?;
+        let phase = match self.receiver.check_health(binding.link).and_then(|()| self.receiver.observe(binding.link)) {
+            Ok(phase) => {
+                self.bridge_unhealthy_since = None;
+                phase
+            }
+            Err(error) => {
+                let unhealthy_since = self.bridge_unhealthy_since.get_or_insert_with(Instant::now);
+                if unhealthy_since.elapsed() > Duration::from_secs(20) {
+                    eprintln!("[si-control] bridge unhealthy >20s ({error}); cancelling wedged SI session");
+                    let _ = self.client.call(
+                        CANCEL,
+                        binding.epoch,
+                        binding.link,
+                        binding.session,
+                        &binding.peer,
+                    );
+                    self.binding.as_mut().unwrap().draining = true;
+                    return Ok(ReceiverPhase::Draining);
+                }
+                return Err(error);
+            }
+        };
         let startup_idle =
             phase == ReceiverPhase::Waiting && binding.ready_at.elapsed() > Duration::from_secs(20);
         if phase == ReceiverPhase::Ended || startup_idle {
@@ -527,13 +593,13 @@ impl ReceiverControl for SiReceiverControl {
             {
                 match self.receiver.stop(binding.link) {
                     Ok(()) => (),
-                    // SETUP won the idle-stop race. The hook's authenticated
-                    // pre-RECORD deadline remains authoritative; do not emit
-                    // an error or cancel a context merely for existing.
+                    // SETUP won the idle-stop race (explicit MHI2Q_RBR_BUSY).
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         return Ok(ReceiverPhase::Waiting);
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        eprintln!("[si-control] idle stop non-busy ({error}); proceeding with SI cancel");
+                    }
                 }
             }
             self.client.call(
@@ -570,6 +636,12 @@ impl ConfiguredReceiverControl {
     }
 }
 impl ReceiverControl for ConfiguredReceiverControl {
+    fn wifi_iap2_target(&mut self) -> Option<(&mut LoopbackReceiverControl, u32, u32)> {
+        match self {
+            Self::Si(control) => control.wifi_iap2_target(),
+            Self::Standalone(_) => None,
+        }
+    }
     fn semantic(&mut self,g:u32,k:u8,d:&[u8])->io::Result<()> {
         match self {Self::Si(c)=>c.semantic(g,k,d),Self::Standalone(c)=>c.semantic(g,k,d)}
     }

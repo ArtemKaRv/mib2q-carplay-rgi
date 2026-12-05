@@ -71,9 +71,15 @@ carplay_build_hook() {
   [ "$WIRELESS_ALT_QEMU" = "1" ] && CFLAGS_EXTRA="$CFLAGS_EXTRA -DMHI2Q_WIRELESS_ALT_QEMU=1"
   if [ "$HOOK_WIRELESS" = "1" ]; then
       CFLAGS_EXTRA="$CFLAGS_EXTRA -DMHI2Q_WIRELESS_ALT=1"
-      QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_pairing.py" || return 1
-      QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_opus.py" || return 1
-      cp "$PROJECT_DIR/build/wireless-codecs/opus-1.5.2/COPYING" "$PROJECT_DIR/$OUTDIR_REL/opus-LICENSE.txt" || return 1
+      if [ "${PREBUILT_WIRELESS_DEPS:-0}" = "1" ]; then
+          [ -f "$PROJECT_DIR/build/wireless-sdk/libwireless_pairing.a" ] || { echo "ERROR: PREBUILT_WIRELESS_DEPS=1 but build/wireless-sdk/libwireless_pairing.a missing"; return 1; }
+          [ -f "$PROJECT_DIR/build/wireless-codecs/opus-qnx/.libs/libopus.a" ] || { echo "ERROR: PREBUILT_WIRELESS_DEPS=1 but build/wireless-codecs/opus-qnx/.libs/libopus.a missing"; return 1; }
+          [ -f "$PROJECT_DIR/build/wireless-codecs/opus-1.5.2/COPYING" ] && cp "$PROJECT_DIR/build/wireless-codecs/opus-1.5.2/COPYING" "$PROJECT_DIR/$OUTDIR_REL/opus-LICENSE.txt" || true
+      else
+          QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_pairing.py" || return 1
+          QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_opus.py" || return 1
+          cp "$PROJECT_DIR/build/wireless-codecs/opus-1.5.2/COPYING" "$PROJECT_DIR/$OUTDIR_REL/opus-LICENSE.txt" || return 1
+      fi
   fi
   if [ "$HOOK_AUDIO" == "0" ]; then
       CFLAGS_EXTRA="$CFLAGS_EXTRA -DHOOK_AUDIO=0"
@@ -153,7 +159,7 @@ carplay_build_hook() {
     DSP_OBJS=""
     WIRELESS_LIB=""
     if [ "$HOOK_WIRELESS" = "1" ]; then
-        SRCS="$SRCS framework/http210_seams.c wireless/stock210_abi.c wireless/wireless_hook.c wireless/media.c wireless/advertisement.c wireless/audio_codec.c wireless/audio_queue.c wireless/audio_stream.c"
+        SRCS="$SRCS framework/http210_seams.c wireless/stock210_abi.c wireless/wireless_hook.c wireless/media.c wireless/mainhigh_relay.c wireless/mainhigh_rtcp.c wireless/advertisement.c wireless/audio_codec.c wireless/audio_queue.c wireless/audio_stream.c"
         HOOK_CFLAGS="$HOOK_CFLAGS -I/src/build/wireless-codecs/opus-1.5.2/include"
         WIRELESS_LIB="/src/build/wireless-sdk/libwireless_pairing.a /src/build/wireless-codecs/opus-qnx/.libs/libopus.a -lbacktrace"
         [ "$HOOK_AUDIO" = "1" ] || SRCS="$SRCS audio/aac_bridge.c"
@@ -238,7 +244,7 @@ carplay_build_hook() {
         mv /tmp/hook_exports_expected_noasbd /tmp/hook_exports_expected
     fi
     if [ "$HOOK_WIRELESS" = "0" ]; then
-        grep -vE "^(RTPJitterBuffer(Init|Read|Free|Reset|PutBusyNode)|mhi2q_wireless_iap2_receive|mhi2q_wireless_iap2_outgoing|mhi2q_wireless_iap2_nmea|HTTPServerCreate|HTTPMessageReadMessage|SocketWriteData|carplay_wireless_copy_pairing_identity|carplay_wireless_receiver_ready|carplay_wireless_receiver_control|AirPlayGetFeatures|TXTRecordSetValue|HTTPServerSetDispatchQueue|HTTPClientCreateWithSocket|AirPlayReceiverSessionScreen_SetSecurityInfo|AirPlayReceiverSessionScreen_ProcessFrames|SocketRecvFrom|sendto|close)$" \
+        grep -vE "^(RTPJitterBuffer(Init|Read|Free|Reset|PutBusyNode)|mhi2q_wireless_iap2_receive|mhi2q_wireless_iap2_outgoing|mhi2q_wireless_iap2_nmea|mhi2q_wireless_iap2_tunnel|HTTPServerCreate|HTTPMessageReadMessage|SocketWriteData|carplay_wireless_copy_pairing_identity|carplay_wireless_receiver_ready|carplay_wireless_receiver_control|AirPlayGetFeatures|TXTRecordSetValue|HTTPServerSetDispatchQueue|HTTPClientCreateWithSocket|AirPlayReceiverSessionScreen_SetSecurityInfo|AirPlayReceiverSessionScreen_ProcessFrames|SocketRecvFrom|sendto|close)$" \
             /tmp/hook_exports_expected > /tmp/hook_exports_expected_nowireless
         mv /tmp/hook_exports_expected_nowireless /tmp/hook_exports_expected
     fi

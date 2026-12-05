@@ -8,12 +8,21 @@ typedef int (*si_read_memory)(void *, uint32_t, void *, size_t);
 struct si_guard_range { uint32_t va; const unsigned char *bytes; size_t size; };
 struct si_ready_snapshot { uint32_t controller, impl, listener; };
 
+#ifdef SI_TARGET_P5092
+#define SI_CONTROLLER_PTR 0x1c5910u
+#define SI_CONTROLLER_IMPL_OFF 0xcc4u
+#define SI_IMPL_STATE_OFF 0x90u
+#define SI_REGISTRATION_ARRAY 0x1c3d60u
+#define SI_DISPATCH_THUNK 0x1653b0u
+#else
 #define SI_CONTROLLER_PTR 0x1c5928u
 #define SI_CONTROLLER_IMPL_OFF 0xcc4u
 #define SI_IMPL_STATE_OFF 0x90u
 /* Job lookup 0x128994 resolves CControllerInternalJobListener::s_listenerArray,
  * not CMediaActiveObjectMediator::s_registrationArray (0x1c5118). */
 #define SI_REGISTRATION_ARRAY 0x1c3c90u
+#define SI_DISPATCH_THUNK 0x1653c0u
+#endif
 
 int si_guard_candidate(si_read_memory read_memory, void *ctx);
 int si_guard_ready(si_read_memory read_memory, void *ctx,

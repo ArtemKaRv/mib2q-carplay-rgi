@@ -49,6 +49,7 @@ public final class CarplayBus {
     public static final int EVT_RGD_UPDATE  = 0x0020;
     public static final int EVT_TEL_LISTS   = 0x0040;   /* sticky text: r.* recents, f.* favorites */
     public static final int EVT_TEL_COMM    = 0x0041;   /* sticky text: signal, registration, airplane, carrier */
+    public static final int EVT_TEL_CALLS   = 0x0042;   /* sticky wireless call snapshot */
 
     /* commands Java -> hook (mirror bus_protocol.h) */
     public static final int CMD_SYNC_REQ       = 0x0100;   /* replay all sticky state       */

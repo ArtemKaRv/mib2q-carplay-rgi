@@ -31,10 +31,12 @@ static void send_location(void *self,const void *shared) {
 }
 static void send_location_base4(void *self,const void *value){send_location((char *)self-4,value);}
 int mhi2q_si_location_install(void) {
+    extern intptr_t mhi2q_dio_text_delta(void);
+    intptr_t d = mhi2q_dio_text_delta();
     volatile uint32_t *primary=(volatile uint32_t *)(uintptr_t)0x1a5734;
     volatile uint32_t *secondary=(volatile uint32_t *)(uintptr_t)0x1a578c;
     if(*primary==(uint32_t)(uintptr_t)send_location&&*secondary==(uint32_t)(uintptr_t)send_location_base4)return 1;
-    if(*primary!=0x17b01c||*secondary!=0x17b014)return 0;
+    if(*primary!=(uint32_t)((intptr_t)0x17b01c+d)||*secondary!=(uint32_t)((intptr_t)0x17b014+d))return 0;
     *primary=(uint32_t)(uintptr_t)send_location;*secondary=(uint32_t)(uintptr_t)send_location_base4;
     __sync_synchronize();fputs("[dio-si] native vehicle NMEA delivery installed\n",stderr);return 1;
 }

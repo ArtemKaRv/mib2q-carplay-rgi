@@ -138,8 +138,8 @@ impl Config {
         if let Some(id) = &config.pairing_id {
             validate_pairing_id(id)?;
         }
-        if !(1..=11).contains(&config.channel) {
-            return Err("MHI2Q_CP_CHANNEL must be 1..11 for this US unit".into());
+        if !(1..=13).contains(&config.channel) {
+            return Err("MHI2Q_CP_CHANNEL must be 1..13".into());
         }
         if config.ssid.len() > 32 || !(8..=63).contains(&config.passphrase.len()) {
             return Err("invalid AP SSID or WPA2 passphrase length".into());
@@ -160,6 +160,11 @@ impl Config {
 pub trait AuthProvider {
     fn certificate(&mut self) -> Result<Vec<u8>, String>;
     fn sign(&mut self, challenge: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+impl AuthProvider for Box<dyn AuthProvider + Send> {
+    fn certificate(&mut self) -> Result<Vec<u8>, String> { (**self).certificate() }
+    fn sign(&mut self, challenge: &[u8]) -> Result<Vec<u8>, String> { (**self).sign(challenge) }
 }
 
 pub struct UnavailableAuth;
@@ -187,7 +192,7 @@ pub struct ControlMachine<A: AuthProvider> {
     identification_complete: bool,
     authentication_complete: bool,
     pending_peer_name: Option<String>,
-    wireless_available: bool,
+    wireless_available: Option<bool>,
     metadata: std::collections::VecDeque<Vec<u8>>,
     semantic: std::collections::VecDeque<Vec<u8>>,
     identification_published: bool,
@@ -202,7 +207,7 @@ impl<A: AuthProvider> ControlMachine<A> {
             identification_complete: false,
             authentication_complete: false,
             pending_peer_name: None,
-            wireless_available: false,
+            wireless_available: None,
             metadata: std::collections::VecDeque::new(),
             semantic: std::collections::VecDeque::new(),
             identification_published: false,
@@ -212,7 +217,7 @@ impl<A: AuthProvider> ControlMachine<A> {
         self.phase
     }
     pub fn wireless_available(&self) -> bool {
-        self.phase == Phase::Authenticated && self.wireless_available
+        self.phase == Phase::Authenticated && self.wireless_available == Some(true)
     }
     pub fn take_metadata(&mut self) -> Option<Vec<u8>> {
         self.metadata.pop_front()
@@ -273,7 +278,8 @@ impl<A: AuthProvider> ControlMachine<A> {
             return Err("iAP2 control session failed; a new link generation is required".into());
         }
         match (self.phase, id) {
-            (Phase::Authenticated, 0x5201|0x5202|0x5204|0xa100|0xa102|0xfffa|0xfffc) => {
+            (Phase::Authenticated, 0x4155 | 0x4158 | 0x4171 | 0xae01 | 0x5201 | 0x5202 | 0x5204
+                | 0xa100 | 0xa102 | 0xfffa | 0xfffc) => {
                 if frame.len()>4095 || self.semantic.len()==32 { return Err("semantic iAP2 backlog exceeded".into()); }
                 self.semantic.push_back(frame.to_vec()); Ok(None)
             }
@@ -345,19 +351,19 @@ impl<A: AuthProvider> ControlMachine<A> {
                 let availability = CarPlayAvailability::decode(frame).map_err(|e| e.to_string())?;
                 self.wireless_available = availability
                     .wireless_attributes
-                    .and_then(|wireless| wireless.available)
-                    == Some(true);
-                if !self.wireless_available {
+                    .and_then(|wireless| wireless.available);
+                if !self.wireless_available() {
                     return Ok(None);
                 }
                 Ok(Some(self.start_session()))
             }
             (Phase::Authenticated, 0x4E0D) => {
-                self.wireless_available = WirelessCarPlayUpdate::decode(frame)
+                let available = WirelessCarPlayUpdate::decode(frame)
                     .map_err(|e| e.to_string())?
                     .status
                     == WirelessCarPlayStatus::Available;
-                Ok(None)
+                let previous = self.wireless_available.replace(available);
+                Ok((available && previous == Some(false)).then(|| self.start_session()))
             }
             (_, 0x5702 | 0x4300) => {
                 Err("CarPlay request before identification and MFi authentication complete".into())
@@ -411,10 +417,15 @@ impl<A: AuthProvider> ControlMachine<A> {
             hardware_version: self.config.hardware.clone(),
             // Native iOS 26.6.2 rejects the Identification exchange itself in
             // these capability lists (1D03 parameters 6/7 name all four IDs).
-            messages_sent_by_accessory: ids(&[0xAA01, 0xAA03, 0x5703, 0x4301, 0x5000,0x5002,0x5200,0x5203,0xa101,0xfffb]),
+            messages_sent_by_accessory: ids(&[
+                0xAA01, 0xAA03, 0x5703, 0x4301, 0x4154, 0x4157,
+                0x415b, 0x415c, 0x415d, 0x415f, 0x4160, 0x4170, 0x5000, 0x5002,
+                0x5200, 0x5203, 0xa101, 0xae00, 0xfffb,
+            ]),
             messages_received_from_accessory: ids(&[
                 0xAA00, 0xAA02, 0xAA04, 0xAA05, 0x5702, 0x4300, 0x4E09, 0x4E0D, 0x5001,
-                0x5201,0x5202,0x5204,0xa100,0xa102,0xfffa,0xfffc,
+                0x4155, 0x4158, 0x4171, 0x5201, 0x5202, 0x5204, 0xa100, 0xa102,
+                0xae01, 0xfffa, 0xfffc,
             ]),
             power_providing_capability: PowerProvidingCapability::None,
             maximum_current_drawn_from_device: 0,
@@ -498,7 +509,7 @@ impl CsmReader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -574,13 +585,16 @@ mod tests {
         assert_eq!(identity.hardware_version, "explicit unit value");
         assert_eq!(
             identity.messages_sent_by_accessory,
-            vec![0xAA,1,0xAA,3,0x57,3,0x43,1,0x50,0,0x50,2,0x52,0,0x52,3,0xa1,1,0xff,0xfb]
+            vec![0xAA, 1, 0xAA, 3, 0x57, 3, 0x43, 1, 0x41, 0x54, 0x41, 0x57,
+                 0x41, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5f, 0x41, 0x60, 0x41, 0x70,
+                 0x50, 0, 0x50, 2, 0x52, 0, 0x52, 3, 0xa1, 1, 0xae, 0, 0xff, 0xfb]
         );
         assert_eq!(
             identity.messages_received_from_accessory,
             vec![
                 0xAA, 0, 0xAA, 2, 0xAA, 4, 0xAA, 5, 0x57, 2, 0x43, 0, 0x4E, 0x09, 0x4E, 0x0D, 0x50,
-                1,0x52,1,0x52,2,0x52,4,0xa1,0,0xa1,2,0xff,0xfa,0xff,0xfc
+                1, 0x41, 0x55, 0x41, 0x58, 0x41, 0x71, 0x52, 1, 0x52, 2, 0x52, 4, 0xa1, 0, 0xa1, 2,
+                0xae, 1, 0xff, 0xfa, 0xff, 0xfc
             ]
         );
         assert!(identity.usb_host_transport_component.is_empty());
@@ -628,7 +642,7 @@ mod tests {
         }
     }
 
-    fn config() -> Config {
+    pub(crate) fn config() -> Config {
         Config {
             name: "Audi Test".into(),
             manufacturer: "Audi".into(),
@@ -877,6 +891,22 @@ mod tests {
         assert!(identity.bluetooth_transport_component[0].supports_iap2_connection);
         assert!(identity.usb_device_transport_component.is_empty());
         assert!(identity.usb_host_transport_component.is_empty());
+    }
+
+    #[test]
+    fn availability_update_after_wired_can_reoffer_wireless_start() {
+        let mut machine = ControlMachine::new(config(), TestAuth);
+        machine.handle(&StartIdentification {}.encode()).unwrap();
+        machine.handle(&IdentificationAccepted {}.encode()).unwrap();
+        machine.handle(&AuthenticationSucceeded {}.encode()).unwrap();
+        let available = WirelessCarPlayUpdate { status: WirelessCarPlayStatus::Available }.encode();
+        let unavailable = WirelessCarPlayUpdate { status: WirelessCarPlayStatus::Unavailable }.encode();
+        assert!(machine.handle(&available).unwrap().is_none());
+        assert!(machine.handle(&unavailable).unwrap().is_none());
+        assert!(!machine.wireless_available());
+        let reply = machine.handle(&available).unwrap().unwrap();
+        assert_eq!(message_id(&reply).unwrap(), 0x4301);
+        assert!(machine.handle(&available).unwrap().is_none());
     }
 
     #[test]

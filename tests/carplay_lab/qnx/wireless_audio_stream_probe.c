@@ -41,6 +41,8 @@ int carplay_wireless_copy_pairing_identity(char *id,size_t size,uint8_t key[32])
 { snprintf(id,size,"QNX-AUDIO-UNIT");if(key)memset(key,0,32);return 0; }
 void cp_wireless_advertisement_failed(void) { ++advertisement_failed; }
 uint64_t cp_media_audio_format(void *j) { return j==owned?format:j==owned_aac?(UINT64_C(1)<<23):0; }
+int cp_media_mainhigh_native(void *j) { (void)j; return 0; }
+void cp_media_mainhigh_clock(void *j,int reset) { (void)j; (void)reset; }
 int cp_media_enabled(void) { return 1; }
 static unsigned emissions;
 static cp_audio_codec *mic_decoder;
@@ -107,6 +109,18 @@ int main(void)
     assert(!cp_audio_queue_read(aq,aac_queued,aac_samples,100000000));
     assert(!memcmp(aac_reference,aac_queued,aac_samples*sizeof(int16_t)));
     puts("AAC_QUEUE_PASS suppressed priming AU, current-AU RTP timestamps, reorder and silence");
+    cp_audio_queue_destroy(aq);
+    aq=cp_audio_queue_create(UINT64_C(1)<<23,300);assert(aq && AAC_VECTOR_COUNT>=4);
+    for(unsigned i=0;i<2;++i)
+        assert(!cp_audio_queue_put(aq,1000+i*1024,aac_vectors[i],aac_lengths[i],1000000));
+    assert(!cp_audio_queue_read(aq,aac_queued,4096,310000000));
+    assert(!cp_audio_queue_read(aq,aac_queued,2048,331000000)); /* Missing AU. */
+    for(unsigned i=0;i<2048;++i)assert(!aac_queued[i]);
+    assert(!cp_audio_queue_put(aq,1000+3*1024,aac_vectors[3],aac_lengths[3],340000000));
+    assert(!cp_audio_queue_read(aq,aac_queued,2048,352000000));
+    nonzero=0;
+    for(unsigned i=0;i<2048;++i)nonzero|=(uint16_t)aac_queued[i];
+    assert(nonzero && !cp_audio_queue_get_stats(aq).underruns);
     cp_audio_queue_destroy(aq);free(aac_queued);
     int (*get_free)(void *,void **)=dlsym(library,"RTPJitterBufferGetFreeNode");
     assert(get_free);

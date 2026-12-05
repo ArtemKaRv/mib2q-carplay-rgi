@@ -132,7 +132,7 @@ static void receiver_on_queue(void *opaque)
         pthread_mutex_unlock(&lock);return;
     }
     if(op->operation==2) {
-        admission_closed=0;op->result=0;pthread_mutex_unlock(&lock);return;
+        admission_closed=0;session_seen=0;op->result=0;pthread_mutex_unlock(&lock);return;
     }
     if(op->operation==1)for(i=0;i<CONNECTIONS;++i) {
         void *context=connections[i].http?cp210_ptr(connections[i].http,8):NULL;
@@ -245,8 +245,9 @@ static int respond(void *http, void *request, int status, const void *body, size
     unsigned int seq;
     int err;
     if (!init || !set_body || !field || !scan || !send_response) return kBadReferenceErr;
-    err = init(header, "HTTP/1.1", status, NULL);
-    if (!err) err = set_body(response, "application/pairing+tlv8", body, length);
+    int command = token(request,CP210_MSG_PATH_PTR,CP210_MSG_PATH_LENGTH,"/command");
+    err = init(header, command ? "RTSP/1.0" : "HTTP/1.1", status, NULL);
+    if (!err) err = set_body(response, command ? NULL : "application/pairing+tlv8", body, length);
     if (!err) err = field(header, "Server", "%s", "AirTunes/210.81");
     if (!err && scan((uint8_t *)request + CP210_MSG_HEADER,
                      cp210_get(request, CP210_MSG_HEADER_LENGTH), "CSeq", "%u", &seq) == 1)
@@ -266,6 +267,16 @@ static int wireless_request(void *http, void *message, int *result)
     verify = token(message, CP210_MSG_PATH_PTR, CP210_MSG_PATH_LENGTH, "/pair-verify");
     setup = token(message, CP210_MSG_PATH_PTR, CP210_MSG_PATH_LENGTH, "/pair-setup");
     if (!verify && !setup) {
+        if (cp_pair_is_encrypted(c->pair) &&
+            token(message,CP210_MSG_METHOD_PTR,CP210_MSG_METHOD_LENGTH,"POST") &&
+            token(message,CP210_MSG_PATH_PTR,CP210_MSG_PATH_LENGTH,"/command")) {
+            status=cp_media_iap2_request(http,message);
+            if(status){
+                *result=respond(http,message,status,NULL,0);
+                pthread_mutex_unlock(&lock);
+                return 1;
+            }
+        }
         if (token(message, CP210_MSG_METHOD_PTR, CP210_MSG_METHOD_LENGTH, "SETUP")) {
             if(admission_closed) {
                 *result=respond(http,message,503,NULL,0);

@@ -46,7 +46,7 @@ int si_guard_ready(si_read_memory read_memory, void *ctx,
         !read_word(read_memory, ctx, SI_REGISTRATION_ARRAY + 4 * SI_VA_CTRL_AO_ID, &listener) ||
         !pointer_ok(listener) || listener != c + 0xd8u ||
         !read_word(read_memory, ctx, listener + 4, &vt) || !pointer_ok(vt) ||
-        !read_word(read_memory, ctx, vt + 24, &dispatch) || dispatch != 0x1653c0u ||
+        !read_word(read_memory, ctx, vt + 24, &dispatch) || dispatch != SI_DISPATCH_THUNK ||
         !read_word(read_memory, ctx, SI_CONTROLLER_PTR, &again) || again != c ||
         !read_word(read_memory, ctx, c + SI_CONTROLLER_IMPL_OFF, &again) || again != impl ||
         !read_word(read_memory, ctx, SI_REGISTRATION_ARRAY + 4 * SI_VA_CTRL_AO_ID, &again) || again != listener ||

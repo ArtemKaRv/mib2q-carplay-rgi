@@ -21,6 +21,7 @@ const OP_HEALTH: u8 = 7;
 const OP_NOW_PLAYING: u8 = 8;
 const OP_IAP2: u8 = 9;
 const OP_IAP2_POLL: u8 = 10;
+const OP_IAP2_TUNNEL: u8 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiverPhase {
@@ -39,9 +40,19 @@ struct BridgeReply {
     observation: Option<ReceiverPhase>,
     semantic: Option<Vec<u8>>,
     semantic_sequence: u32,
+    tunnel: Option<TunnelReply>,
+}
+
+pub(crate) struct TunnelReply {
+    pub cookie: u64,
+    pub sent: bool,
+    pub data: Vec<u8>,
 }
 
 pub trait ReceiverControl {
+    fn wifi_iap2_target(&mut self) -> Option<(&mut LoopbackReceiverControl, u32, u32)> {
+        None
+    }
     fn semantic(&mut self,_generation:u32,_kind:u8,_data:&[u8])->io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported,"wireless semantic channel unavailable"))
     }
@@ -167,10 +178,11 @@ impl LoopbackReceiverControl {
         payload: Option<&[u8]>,
     ) -> io::Result<BridgeReply> {
         if let Some(frame) = payload {
-            if si.is_none() || !matches!(operation,OP_NOW_PLAYING|OP_IAP2|OP_IAP2_POLL) ||
+            if si.is_none() || !matches!(operation,OP_NOW_PLAYING|OP_IAP2|OP_IAP2_POLL|OP_IAP2_TUNNEL) ||
                 (operation==OP_NOW_PLAYING && (frame.len()<6 || frame.len()>4096)) ||
                 (operation==OP_IAP2 && (frame.len()<6 || frame.len()>8192 || frame[0]>2 || frame[1..5]==[0;4])) ||
-                (operation==OP_IAP2_POLL && frame.len()!=4)
+                (operation==OP_IAP2_POLL && frame.len()!=4) ||
+                (operation==OP_IAP2_TUNNEL && !(8..=8192).contains(&frame.len()))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -180,10 +192,13 @@ impl LoopbackReceiverControl {
         }
         let timeout = if operation == OP_START {
             Duration::from_secs(8)
+        } else if operation == OP_IAP2_TUNNEL {
+            Duration::from_millis(200)
         } else {
             Duration::from_secs(2)
         };
         let mut stream = TcpStream::connect_timeout(&address.into(), timeout)?;
+        if operation == OP_IAP2_TUNNEL { stream.set_nodelay(true)?; }
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let mut request = [0u8; 16];
@@ -212,10 +227,10 @@ impl LoopbackReceiverControl {
             ));
         }
         if response[5] != 0 {
-            let kind = if matches!(response[5],1|3) {
-                io::ErrorKind::WouldBlock
-            } else {
-                io::ErrorKind::Other
+            let kind = match response[5] {
+                3 => io::ErrorKind::WouldBlock,   /* MHI2Q_RBR_BUSY: active media */
+                1 => io::ErrorKind::NotConnected, /* MHI2Q_RBR_NOT_READY: not active/ready */
+                _ => io::ErrorKind::Other,
             };
             return Err(io::Error::new(
                 kind,
@@ -246,6 +261,22 @@ impl LoopbackReceiverControl {
                 observation: None,
                 semantic: None,
                 semantic_sequence:0,
+                tunnel: None,
+            });
+        }
+        if operation == OP_IAP2_TUNNEL {
+            let mut header = [0; 11];
+            stream.read_exact(&mut header)?;
+            let cookie = u64::from_le_bytes(header[..8].try_into().unwrap());
+            let length = u16::from_le_bytes(header[9..].try_into().unwrap()) as usize;
+            if length > 8192 || header[8] > 1 || (cookie == 0 && (length != 0 || header[8] != 0)) {
+                return Err(io::Error::other("invalid Wi-Fi iAP2 reply"));
+            }
+            let mut data = vec![0; length];
+            stream.read_exact(&mut data)?;
+            return Ok(BridgeReply {
+                identity: None, observation: None, semantic: None, semantic_sequence: 0,
+                tunnel: Some(TunnelReply { cookie, sent: header[8] == 1, data }),
             });
         }
         let mut semantic_sequence=0;
@@ -258,7 +289,10 @@ impl LoopbackReceiverControl {
             if size==0 { None } else {
                 let mut frame=vec![0;size];stream.read_exact(&mut frame)?;
                 let id=crate::control::message_id(&frame).map_err(io::Error::other)?;
-                if !matches!(id,0x5000|0x5200|0x5203|0xa101|0xfffb) {return Err(io::Error::other("forbidden semantic output"));}
+                if !matches!(id, 0x4154 | 0x4157 | 0x415b | 0x415c | 0x415d | 0x415f
+                    | 0x4160 | 0x4170 | 0x5000 | 0x5200 | 0x5203 | 0xa101 | 0xae00 | 0xfffb) {
+                    return Err(io::Error::other("forbidden semantic output"));
+                }
                 Some(frame)
             }
         } else {None};
@@ -290,6 +324,7 @@ impl LoopbackReceiverControl {
             observation,
             semantic,
             semantic_sequence,
+            tunnel: None,
         })
     }
 
@@ -320,6 +355,19 @@ impl LoopbackReceiverControl {
     }
 }
 
+impl LoopbackReceiverControl {
+    pub(crate) fn tunnel_exchange(&mut self, generation: u32, cookie: u64, bytes: &[u8])
+        -> io::Result<TunnelReply>
+    {
+        let mut payload = Vec::with_capacity(8 + bytes.len());
+        payload.extend_from_slice(&cookie.to_le_bytes());
+        payload.extend_from_slice(bytes);
+        Self::exchange_payload(self.address, OP_IAP2_TUNNEL, generation, self.airplay_port,
+                               self.si, Some(&payload))?
+            .tunnel.ok_or_else(|| io::Error::other("missing Wi-Fi iAP2 reply"))
+    }
+}
+
 impl ReceiverControl for LoopbackReceiverControl {
     fn semantic(&mut self,generation:u32,kind:u8,data:&[u8])->io::Result<()> {
         if self.si.is_none()||kind>2||data.is_empty()||data.len()>8187{return Err(io::Error::new(io::ErrorKind::Unsupported,"invalid semantic input/binding"));}
@@ -329,8 +377,8 @@ impl ReceiverControl for LoopbackReceiverControl {
             match Self::exchange_payload(self.address,OP_IAP2,generation,self.airplay_port,self.si,Some(&frame)) {
                 Ok(_)=>return Ok(()),
                 Err(error) if attempt<2&&matches!(error.kind(),io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock|
-                    io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset|io::ErrorKind::ConnectionAborted|
-                    io::ErrorKind::ConnectionRefused|io::ErrorKind::UnexpectedEof)=>{thread::sleep(Duration::from_millis(50));},
+                    io::ErrorKind::NotConnected|io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset|
+                    io::ErrorKind::ConnectionAborted|io::ErrorKind::ConnectionRefused|io::ErrorKind::UnexpectedEof)=>{thread::sleep(Duration::from_millis(50));},
                 Err(error)=>return Err(error),
             }
         }
@@ -359,8 +407,8 @@ impl ReceiverControl for LoopbackReceiverControl {
             match Self::exchange_payload(self.address,OP_NOW_PLAYING,generation,self.airplay_port,self.si,Some(frame)) {
                 Ok(_)=>return Ok(()),
                 Err(error) if attempt<2&&matches!(error.kind(),io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock|
-                    io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset|io::ErrorKind::ConnectionAborted|
-                    io::ErrorKind::ConnectionRefused|io::ErrorKind::UnexpectedEof)=>thread::sleep(Duration::from_millis(50)),
+                    io::ErrorKind::NotConnected|io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset|
+                    io::ErrorKind::ConnectionAborted|io::ErrorKind::ConnectionRefused|io::ErrorKind::UnexpectedEof)=>thread::sleep(Duration::from_millis(50)),
                 Err(error)=>return Err(error),
             }
         }
@@ -466,9 +514,15 @@ pub struct ReceiverWorker {
 
 impl ReceiverWorker {
     pub fn new<R: ReceiverControl + Send + 'static>(control: R) -> Self {
+        Self::with_wifi_iap2(control, None)
+    }
+
+    pub fn with_wifi_iap2<R: ReceiverControl + Send + 'static>(
+        control: R, mut wifi_iap2: Option<crate::wifi_iap2::WifiIap2>,
+    ) -> Self {
         let (commands, requests) = mpsc::channel();
-        let (metadata, metadata_rx) = mpsc::sync_channel::<(u32, Vec<u8>)>(16);
-        let (semantic,semantic_rx)=mpsc::sync_channel::<(u32,u8,Vec<u8>)>(32);
+        let (metadata, metadata_rx) = mpsc::sync_channel::<(u32, Vec<u8>)>(32);
+        let (semantic,semantic_rx)=mpsc::sync_channel::<(u32,u8,Vec<u8>)>(256);
         let (outgoing_tx,outgoing)=mpsc::sync_channel::<(u32,u32,Vec<u8>)>(16);
         let delivery_epoch=Arc::new(AtomicU32::new(1));let worker_epoch=delivery_epoch.clone();
         let (results, replies) = mpsc::channel();
@@ -483,25 +537,34 @@ impl ReceiverWorker {
             let mut semantic_polled=std::time::Instant::now();
             let mut semantic_retry=std::time::Instant::now();
             loop {
+                let wifi_ready = wifi_iap2.as_mut().is_some_and(|tunnel|
+                    tunnel.tick(lease.control.wifi_iap2_target()));
+                if wifi_ready {
+                    while semantic_rx.try_recv().is_ok() {}
+                    while metadata_rx.try_recv().is_ok() {}
+                    semantic_ready=false;
+                }
                 /* Authenticated bootstrap and native media have independent
                  * lifetimes. SI can retain IP media across an RFCOMM reset;
                  * the control implementation revalidates that admission. */
-                if let Some((generation,frame))=&identification {
+                if let Some((generation,frame))=identification.as_ref().filter(|_| !wifi_ready) {
                     let generation=*generation;
                     if !semantic_ready && std::time::Instant::now()>=semantic_retry {
                         semantic_retry=std::time::Instant::now()+Duration::from_millis(250);
                         match lease.control.semantic(generation,0,frame) {
                             Ok(())=>semantic_ready=true,
-                            Err(error) if error.kind()==io::ErrorKind::Unsupported=>{},
+                            Err(error) if matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock) => {},
                             Err(error)=>eprintln!("[receiver-control] semantic begin rejected: {error}"),
                         }
                     }
                     if semantic_ready {
-                        if let Ok((origin,kind,data))=semantic_rx.try_recv() {
+                        for _ in 0..32 {
+                            let Ok((origin,kind,data))=semantic_rx.try_recv() else { break; };
                             if origin==generation {
                                 if let Err(error)=lease.control.semantic(generation,kind,&data) {
                                     eprintln!("[receiver-control] semantic input rejected: {error}");
                                     while semantic_rx.try_recv().is_ok(){}semantic_ready=false;
+                                    break;
                                 }
                             }
                         }
@@ -527,6 +590,8 @@ impl ReceiverWorker {
                             if matches!(phase, ReceiverPhase::Ended | ReceiverPhase::Restarted) {
                                 lease.active = None;
                                 semantic_ready=false;
+                                while semantic_rx.try_recv().is_ok() {}
+                                while metadata_rx.try_recv().is_ok() {}
                                 if worker_epoch.fetch_add(1,Ordering::AcqRel)==u32::MAX {break;}
                             }
                             if let Some(generation) = current {
@@ -563,9 +628,8 @@ impl ReceiverWorker {
                     }
                     Command::Start(generation) => {
                         if worker_epoch.fetch_add(1,Ordering::AcqRel)==u32::MAX {break;}
-                        while semantic_rx.try_recv().is_ok(){}semantic_ready=false;
+                        semantic_ready=false;
                         semantic_retry=std::time::Instant::now();
-                        while metadata_rx.try_recv().is_ok() {}
                         current = Some(generation);
                         previous = None;
                         let result = lease.start(generation).and_then(|()| {
@@ -583,7 +647,7 @@ impl ReceiverWorker {
                         while metadata_rx.try_recv().is_ok() {}
                         current = None;
                         previous = None;
-                        lease.reset();
+                        if !wifi_ready { lease.reset(); }
                     }
                 }
             }

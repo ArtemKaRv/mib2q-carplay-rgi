@@ -43,11 +43,12 @@ static int reaped(pid_t *pid, int *status)
     if (got == *pid || (got < 0 && errno == ECHILD)) { *pid = -1; return 1; }
     return 0;
 }
-static int wait_child(pid_t *pid, int milliseconds, int *status)
+static int wait_child(pid_t *pid, int milliseconds, int *status, int interruptible)
 {
     uint64_t end = now_ms() + (unsigned)milliseconds;
     do {
         if (reaped(pid, status)) return 0;
+        if (interruptible && stopping) return -1;
         (void)poll(NULL, 0, 20);
     } while (now_ms() && now_ms() < end);
     return -1;
@@ -57,12 +58,12 @@ static int stop_child(pid_t *pid, int grace, int force)
     int status = 0;
     if (reaped(pid, &status)) return 0;
     (void)kill(*pid, SIGTERM);
-    if (!wait_child(pid, grace, &status)) return 0;
+    if (!wait_child(pid, grace, &status, 0)) return 0;
     if (!force) return -1;
     (void)kill(*pid, SIGKILL);
-    return wait_child(pid, 500, &status);
+    return wait_child(pid, 500, &status, 0);
 }
-static pid_t launch(const char *path, int responder)
+static pid_t launch(const char *path, int responder, const char *argument)
 {
     pid_t pid = fork();
     if (!pid) {
@@ -78,7 +79,7 @@ static pid_t launch(const char *path, int responder)
             execl(path, path, "-f", (char *)NULL);
         } else {
             unsetenv("LD_PRELOAD");
-            execl(path, path, (char *)NULL);
+            execl(path, path, argument, (char *)NULL);
         }
         _exit(127);
     }
@@ -86,14 +87,25 @@ static pid_t launch(const char *path, int responder)
 }
 static int probe(const char *path, int timeout)
 {
-    pid_t pid = launch(path, 0);
+    pid_t pid = launch(path, 0, NULL);
     if (pid < 0) return 1;
     int status = 0;
-    if (wait_child(&pid, timeout, &status)) {
+    if (wait_child(&pid, timeout, &status, 1)) {
         (void)stop_child(&pid, 100, 1);
         return 124;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+static void clear_si_ie(const char *daemon)
+{
+    pid_t pid = launch(daemon, 0, "--clear-ie");
+    int status = 0;
+    if (pid < 0 || wait_child(&pid, 6000, &status, 0)) {
+        if (pid > 0) (void)stop_child(&pid, 100, 1);
+        fprintf(stderr, "[wireless-runtime] Wi-Fi IE cleanup did not finish\n");
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+        fprintf(stderr, "[wireless-runtime] Wi-Fi IE cleanup failed\n");
+    }
 }
 static int runtime_lock(const char *path)
 {
@@ -141,7 +153,7 @@ int main(int argc, char **argv)
     const char *check = value("MHI2Q_CP_MDNS_PROBE", default_probe);
     const char *binary = value("MHI2Q_CP_MDNS_BINARY", "/mnt/app/armle/usr/sbin/mdnsd");
     int deadline = number("MHI2Q_CP_MDNS_READY_MS", 8000, 500, 30000);
-    int probe_ms = number("MHI2Q_CP_MDNS_PROBE_MS", 1000, 100, 3000);
+    int probe_ms = number("MHI2Q_CP_MDNS_PROBE_MS", 2000, 100, 10000);
     int health_ms = number("MHI2Q_CP_MDNS_HEALTH_MS", 5000, 200, 30000);
     int stop_ms = number("MHI2Q_CP_RUNTIME_STOP_MS", 25000, 1000, 60000);
     int lock = runtime_lock(value("MHI2Q_CP_MDNS_LOCK", "/mnt/persist/.mhi2q_mdns_runtime.lock"));
@@ -168,7 +180,7 @@ restart:
         if (!S_ISDIR(st.st_mode) || access(binary, X_OK)) {
             fprintf(stderr, "[wireless-runtime] mDNS directory/binary invalid\n"); goto done;
         }
-        mdns = launch(binary, 1);
+        mdns = launch(binary, 1, NULL);
         if (mdns < 0) goto done;
         fprintf(stderr, "[wireless-runtime] mDNS child=%ld starting\n", (long)mdns);
         uint64_t end = now_ms() + (unsigned)deadline;
@@ -188,15 +200,21 @@ restart:
     if (setenv("MHI2Q_CP_MDNS_MANAGED", "1", 1) ||
         setenv("MHI2Q_CP_MDNS_BINARY", binary, 1)) goto done;
     if (child <= 0) {
-        child = launch(argv[1], 0);
+        child = launch(argv[1], 0, NULL);
         if (child < 0) goto done;
         fprintf(stderr, "[wireless-runtime] %s child=%ld\n", si_mode ? "bootstrap" : "supervisor", (long)child);
     }
     uint64_t next = now_ms() + (unsigned)health_ms;
+    int consecutive_probe_failures = 0;
     result = 0;
     while (!stopping) {
         if (reaped(&child, &status)) {
             result = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            if (si_mode && !stopping) {
+                fprintf(stderr, "[wireless-runtime] bootstrap exited rc=%d; restarting in 2s\n", result);
+                for (int w = 0; w < 20 && !stopping; ++w) (void)poll(NULL, 0, 100);
+                if (!stopping) goto restart;
+            }
             break;
         }
         handoff = si_mode ? 0 : wired_owner();
@@ -213,9 +231,26 @@ restart:
         if (now_ms() >= next) {
             int health = probe(check, probe_ms);
             if (health) {
-                if (si_mode && health == 2) goto restart;
-                handoff = wired_owner();
-                fprintf(stderr, "[wireless-runtime] mDNS IPC lost status=%d\n", health); result = 1; break;
+                if (si_mode && health == 2) {
+                    if (mdns > 0) (void)stop_child(&mdns, 2000, 1);
+                    goto restart;
+                }
+                consecutive_probe_failures++;
+                fprintf(stderr, "[wireless-runtime] mDNS probe warn status=%d (%d/2)\n",
+                        health, consecutive_probe_failures);
+                if (consecutive_probe_failures >= 2) {
+                    if (si_mode) {
+                        fprintf(stderr, "[wireless-runtime] mDNS IPC lost status=%d in SI mode; retrying\n", health);
+                        if (mdns > 0) (void)stop_child(&mdns, 2000, 1);
+                        for (int w = 0; w < 20 && !stopping; ++w) (void)poll(NULL, 0, 100);
+                        if (!stopping) goto restart;
+                        break;
+                    }
+                    handoff = wired_owner();
+                    fprintf(stderr, "[wireless-runtime] mDNS IPC lost status=%d\n", health); result = 1; break;
+                }
+            } else {
+                consecutive_probe_failures = 0;
             }
             next = now_ms() + (unsigned)health_ms;
         }
@@ -228,8 +263,16 @@ done:
         fprintf(stderr, "[wireless-runtime] supervisor did not finish; mDNS preserved for recovery\n");
         result = 1;
     } else {
+        if (si_mode) clear_si_ie(argv[1]);
+        if (handoff <= 1 && !si_mode && !stopping) {
+            pid_t p = lock_owner(value("MHI2Q_DIO_WIRED_PRIORITY_LOCK", "/mnt/persist/.mhi2q_dio_wired_priority.lock"));
+            if (p > 1) handoff = p;
+        }
         if (handoff > 1) {
-            fprintf(stderr, "[wireless-runtime] wired owner active; wireless supervisor suspended\n");
+            fprintf(stderr, "[wireless-runtime] wired owner active; preserving mDNS and suspending wireless supervisor\n");
+            /* Never kill mdnsd after wired dio_manager has already started:
+             * wired dio_manager relies on mdnsd immediately after carplay0
+             * comes up, and killing it mid-startup causes TIMEOUT_SHUTDOWN. */
             /* A connected wired owner may remain indefinitely. This is an
              * interruptible supervision state, with no child wait or IPC. */
             pid_t priority;
@@ -240,7 +283,24 @@ done:
             } while (!stopping && priority > 0);
             if (mdns > 0) (void)reaped(&mdns, &status);
             if (stopping) { result = mdns > 0 ? 1 : 0; goto finish; }
-            if (priority < 0 || lock_owner(value("MHI2Q_DIO_OWNER_LOCK", "/mnt/persist/.mhi2q_dio_owner.lock")) != 0)
+            if (priority < 0) goto finish;
+            /* Wait a bounded 5s cooldown after wired release so USB replug or
+             * SI's 3s restartDelay never races a fresh wireless dio_manager. */
+            uint64_t cooldown_end = now_ms() + 5000;
+            while (!stopping && now_ms() && now_ms() < cooldown_end) {
+                if (lock_owner(value("MHI2Q_DIO_WIRED_PRIORITY_LOCK", "/mnt/persist/.mhi2q_dio_wired_priority.lock")) > 0) {
+                    /* Another wired session started during cooldown; stay suspended. */
+                    do {
+                        priority = lock_owner(value("MHI2Q_DIO_WIRED_PRIORITY_LOCK", "/mnt/persist/.mhi2q_dio_wired_priority.lock"));
+                        if (!stopping && priority > 0) (void)poll(NULL, 0, 100);
+                    } while (!stopping && priority > 0);
+                    cooldown_end = now_ms() + 5000;
+                    continue;
+                }
+                (void)poll(NULL, 0, 100);
+            }
+            if (stopping) { result = 0; goto finish; }
+            if (lock_owner(value("MHI2Q_DIO_OWNER_LOCK", "/mnt/persist/.mhi2q_dio_owner.lock")) != 0)
                 goto finish;
             fprintf(stderr, "[wireless-runtime] wired release; restoring mDNS and supervisor\n");
             goto restart;

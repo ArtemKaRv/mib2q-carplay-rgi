@@ -59,12 +59,20 @@ static int exact_property_image(void)
 #ifdef MHI2Q_PROPERTY_HANDOFF_FORCE_GUARD_FAIL_QEMU
     return 0;
 #else
-    static const uint8_t delegate_call[] = {
+    static const uint8_t delegate_call_p5087[] = {
         0x4c, 0x30, 0x8d, 0xe5, 0xc5, 0xd8, 0xfe, 0xeb,
         0x00, 0xc0, 0xa0, 0xe3
     };
-    static const uint8_t provider_post_wait[] = {
+    static const uint8_t delegate_call_p5092[] = {
+        0x4c, 0x30, 0x8d, 0xe5, 0xc9, 0xd8, 0xfe, 0xeb,
+        0x00, 0xc0, 0xa0, 0xe3
+    };
+    static const uint8_t provider_post_wait_p5087[] = {
         0xca, 0x22, 0xff, 0xeb, 0x04, 0x00, 0xa0, 0xe1,
+        0x00, 0x10, 0xe0, 0xe3, 0x55, 0xfb, 0xff, 0xeb
+    };
+    static const uint8_t provider_post_wait_p5092[] = {
+        0x4c, 0x2d, 0xff, 0xeb, 0x04, 0x00, 0xa0, 0xe1,
         0x00, 0x10, 0xe0, 0xe3, 0x55, 0xfb, 0xff, 0xeb
     };
     static const uint8_t wait_wrapper[] = {
@@ -85,18 +93,28 @@ static int exact_property_image(void)
         0x00, 0xc0, 0x8d, 0xe5, 0xe3, 0xfc, 0xff, 0xeb,
         0xf0, 0x01, 0x84, 0xe5
     };
-    static const uint8_t destructor_release[] = {
+    static const uint8_t destructor_release_p5087[] = {
         0xf0, 0x01, 0x94, 0xe5, 0x00, 0x00, 0x50, 0xe3,
         0x00, 0x00, 0x00, 0x0a, 0x7e, 0xdc, 0xfe, 0xeb,
         0xe0, 0x02, 0x94, 0xe5
     };
-    return code_matches(0x0015c6c0u, delegate_call, sizeof(delegate_call)) &&
-           code_matches(0x001586ecu, provider_post_wait, sizeof(provider_post_wait)) &&
-           code_matches(0x00157454u, wait_wrapper, sizeof(wait_wrapper)) &&
-           code_matches(0x0017638cu, signal_entry, sizeof(signal_entry)) &&
-           code_matches(0x00176488u, wait_entry, sizeof(wait_entry)) &&
-           code_matches(0x00160a74u, worker_result, sizeof(worker_result)) &&
-           code_matches(0x0015b498u, destructor_release, sizeof(destructor_release));
+    static const uint8_t destructor_release_p5092[] = {
+        0xf0, 0x01, 0x94, 0xe5, 0x00, 0x00, 0x50, 0xe3,
+        0x00, 0x00, 0x00, 0x0a, 0x82, 0xdc, 0xfe, 0xeb,
+        0xe0, 0x02, 0x94, 0xe5
+    };
+    extern intptr_t mhi2q_dio_text_delta(void);
+    intptr_t d = mhi2q_dio_text_delta();
+    const uint8_t *exp_delegate = d ? delegate_call_p5092 : delegate_call_p5087;
+    const uint8_t *exp_post_wait = d ? provider_post_wait_p5092 : provider_post_wait_p5087;
+    const uint8_t *exp_dtor_rel = d ? destructor_release_p5092 : destructor_release_p5087;
+    return code_matches((uintptr_t)((intptr_t)0x0015c6c0u + d), exp_delegate, sizeof(delegate_call_p5087)) &&
+           code_matches((uintptr_t)((intptr_t)0x001586ecu + d), exp_post_wait, sizeof(provider_post_wait_p5087)) &&
+           code_matches((uintptr_t)((intptr_t)0x00157454u + d), wait_wrapper, sizeof(wait_wrapper)) &&
+           code_matches((uintptr_t)((intptr_t)0x0017638cu + d), signal_entry, sizeof(signal_entry)) &&
+           code_matches((uintptr_t)((intptr_t)0x00176488u + d), wait_entry, sizeof(wait_entry)) &&
+           code_matches((uintptr_t)((intptr_t)0x00160a74u + d), worker_result, sizeof(worker_result)) &&
+           code_matches((uintptr_t)((intptr_t)0x0015b498u + d), exp_dtor_rel, sizeof(destructor_release_p5087));
 #endif
 }
 
@@ -294,8 +312,10 @@ void AirPlayReceiverServerSetDelegate(void *server, const void *delegate)
         return;
     const char *mode=getenv("MHI2Q_DIO_OWNER_MODE");
     if(mode && !strcmp(mode,"wired")) {real(server,delegate);return;}
+    extern intptr_t mhi2q_dio_text_delta(void);
+    intptr_t d = mhi2q_dio_text_delta();
     if (!__progname || strcmp(__progname, "dio_manager") != 0 ||
-        (uintptr_t)__builtin_return_address(0) != 0x0015c6c8u || !delegate) {
+        (uintptr_t)__builtin_return_address(0) != (uintptr_t)((intptr_t)0x0015c6c8u + d) || !delegate) {
         real(server, delegate);
         return;
     }
@@ -303,10 +323,10 @@ void AirPlayReceiverServerSetDelegate(void *server, const void *delegate)
         !mhi2q_probe_manager() ||
         ((void *const *)delegate)[0] != mhi2q_probe_manager() ||
         ((void *const *)delegate)[2] != NULL ||
-        ((void *const *)delegate)[3] != (void *)0x00158690u ||
+        ((void *const *)delegate)[3] != (void *)((intptr_t)0x00158690u + d) ||
         ((void *const *)delegate)[4] != NULL ||
-        ((void *const *)delegate)[5] != (void *)0x00157a04u ||
-        ((void *const *)delegate)[6] != (void *)0x001549f0u) {
+        ((void *const *)delegate)[5] != (void *)((intptr_t)0x00157a04u + d) ||
+        ((void *const *)delegate)[6] != (void *)((intptr_t)0x001549f0u + d)) {
         __sync_lock_test_and_set(&property_failed, 1);
         (void)write(2, "[dio-property] image/delegate guard failed\n",
                     sizeof("[dio-property] image/delegate guard failed\n") - 1);

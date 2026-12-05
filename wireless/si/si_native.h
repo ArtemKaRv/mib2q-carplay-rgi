@@ -10,4 +10,6 @@ int32_t si_native_connect(void *controller, uint32_t device, uint32_t app);
 int32_t si_native_carplay_device(void *data_proxy, uint32_t app, uint32_t device);
 /* 0 native USB, 1 native WLAN, -1 inconsistent/unknown CarPlay context. */
 int si_native_child_transport(void);
+/* Auto-preempt an active wireless session when a USB CarPlay device is plugged in. */
+void si_native_check_usb_preempt(struct si_native_context *ctx);
 #endif

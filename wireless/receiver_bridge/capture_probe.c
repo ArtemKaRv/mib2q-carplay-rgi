@@ -49,7 +49,13 @@
 
 static volatile unsigned int capture_enabled;
 static volatile uintptr_t captured_manager;
+static intptr_t dio_text_delta;
 extern char *__progname;
+
+intptr_t mhi2q_dio_text_delta(void)
+{
+    return dio_text_delta;
+}
 
 #ifdef MHI2Q_CAPTURE_VIDEO_QEMU
 #include <stddef.h>
@@ -1905,18 +1911,26 @@ static void *post_start_event(void *arg)
  * Retain stock behavior for every other caller, mode and executable. */
 static int managed_mdns_target(pid_t pid, int signo, uintptr_t caller)
 {
-    static const uint8_t stop_call[] = {
+    static const uint8_t stop_call_p5087[] = {
         0x00,0x00,0x58,0xe3, 0x05,0x00,0xa0,0xe1,
         0x0f,0x10,0xa0,0x13, 0x09,0x10,0xa0,0x03,
         0xfc,0x2e,0xff,0xeb
     };
+    static const uint8_t stop_call_p5092[] = {
+        0x00,0x00,0x58,0xe3, 0x05,0x00,0xa0,0xe1,
+        0x0f,0x10,0xa0,0x13, 0x09,0x10,0xa0,0x03,
+        0x00,0x2f,0xff,0xeb
+    };
     const char *mode = getenv("MHI2Q_DIO_OWNER_MODE");
     const char *managed = getenv("MHI2Q_CP_MDNS_MANAGED");
     const char *binary = getenv("MHI2Q_CP_MDNS_BINARY");
-    if (!capture_enabled || caller != 0x001472fcu || pid <= 1 ||
+    uintptr_t stop_va = (uintptr_t)((intptr_t)0x001472e8u + dio_text_delta);
+    uintptr_t stop_caller = (uintptr_t)((intptr_t)0x001472fcu + dio_text_delta);
+    const uint8_t *expected_stop = dio_text_delta ? stop_call_p5092 : stop_call_p5087;
+    if (!capture_enabled || caller != stop_caller || pid <= 1 ||
         (signo != SIGTERM && signo != SIGKILL) || !mode || strcmp(mode,"wireless") ||
         !managed || strcmp(managed,"1") || !binary || binary[0] != '/' ||
-        memcmp((const void *)0x001472e8u, stop_call, sizeof(stop_call))) return 0;
+        memcmp((const void *)stop_va, expected_stop, sizeof(stop_call_p5087))) return 0;
     char path[80];
     snprintf(path, sizeof(path), "/proc/%ld/as", (long)pid);
     int fd = open(path, O_RDONLY);
@@ -1954,11 +1968,17 @@ int CFObjectSetPropertyCString(void *object, void *queue, void *setter,
     typedef int (*setter_fn)(void *, void *, void *, uint32_t, void *,
                              void *, const void *, size_t);
     static setter_fn real;
+    const char *mode = getenv("MHI2Q_DIO_OWNER_MODE");
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    uintptr_t iface_caller = (uintptr_t)((intptr_t)0x0015c580u + dio_text_delta);
+    /* P5087 CFLString("interfaceName") is at 0x195ef8 (chars at 0x195f00);
+     * P5092 shifts by -0x10 to 0x195ee8 (chars at 0x195ef0). */
+    void *iface_prop = (void *)((intptr_t)0x00195ef8u + dio_text_delta);
     int substitute = capture_enabled && __progname &&
                      strcmp(__progname, "dio_manager") == 0 &&
-                     caller == 0x0015c580u &&
-                     property == (void *)0x00195ef8u &&
+                     !(mode && strcmp(mode, "wired") == 0) &&
+                     caller == iface_caller &&
+                     property == iface_prop &&
                      value && (!strcmp((const char *)value, "carplay0") ||
                                !strcmp((const char *)value, "uap0"));
     if (!real)
@@ -1985,27 +2005,41 @@ __attribute__((constructor)) static void enable_capture(void)
         0x03, 0xa1, 0xff, 0xeb, 0x00, 0x00, 0x56, 0xe3,
         0x38, 0x60, 0x84, 0xe5
     };
-    static const uint8_t manager_new[20] = {
+    static const uint8_t manager_new_p5087[20] = {
         0x2f, 0x0e, 0xa0, 0xe3, 0x03, 0x70, 0x95, 0xe7,
         0x07, 0x10, 0xa0, 0xe1, 0x5f, 0x83, 0xfe, 0xeb,
         0x40, 0x10, 0x84, 0xe2
     };
-    static const uint8_t next_new[20] = {
+    static const uint8_t manager_new_p5092[20] = {
+        0x2f, 0x0e, 0xa0, 0xe3, 0x03, 0x70, 0x95, 0xe7,
+        0x07, 0x10, 0xa0, 0xe1, 0x63, 0x83, 0xfe, 0xeb,
+        0x40, 0x10, 0x84, 0xe2
+    };
+    static const uint8_t next_new_p5087[20] = {
         0x70, 0x00, 0xa0, 0xe3, 0x07, 0x10, 0xa0, 0xe1,
         0x56, 0x83, 0xfe, 0xeb, 0x00, 0x60, 0xa0, 0xe1,
         0x75, 0xc8, 0xff, 0xeb
     };
+    static const uint8_t next_new_p5092[20] = {
+        0x70, 0x00, 0xa0, 0xe3, 0x07, 0x10, 0xa0, 0xe1,
+        0x5a, 0x83, 0xfe, 0xeb, 0x00, 0x60, 0xa0, 0xe1,
+        0x75, 0xc8, 0xff, 0xeb
+    };
     if (!__progname || strcmp(__progname, "dio_manager") != 0)
         return;
-    if (memcmp((const void *)0x00171c10u, init_prefix,
-               sizeof(init_prefix)) != 0 ||
-        memcmp((const void *)0x00171c38u, manager_new,
-               sizeof(manager_new)) != 0 ||
-        memcmp((const void *)0x00171c50u, manager_call,
-               sizeof(manager_call)) != 0 ||
-        memcmp((const void *)0x00171c60u, next_new,
-               sizeof(next_new)) != 0 ||
-        *(const uintptr_t *)DIO_MANAGER_VPTR != DIO_MANAGER_DTOR) {
+    if (*(const uintptr_t *)DIO_MANAGER_VPTR == DIO_MANAGER_DTOR &&
+        memcmp((const void *)0x00171c10u, init_prefix, sizeof(init_prefix)) == 0 &&
+        memcmp((const void *)0x00171c38u, manager_new_p5087, sizeof(manager_new_p5087)) == 0 &&
+        memcmp((const void *)0x00171c50u, manager_call, sizeof(manager_call)) == 0 &&
+        memcmp((const void *)0x00171c60u, next_new_p5087, sizeof(next_new_p5087)) == 0) {
+        dio_text_delta = 0;
+    } else if (*(const uintptr_t *)DIO_MANAGER_VPTR == (DIO_MANAGER_DTOR - 0x10u) &&
+               memcmp((const void *)0x00171c00u, init_prefix, sizeof(init_prefix)) == 0 &&
+               memcmp((const void *)0x00171c28u, manager_new_p5092, sizeof(manager_new_p5092)) == 0 &&
+               memcmp((const void *)0x00171c40u, manager_call, sizeof(manager_call)) == 0 &&
+               memcmp((const void *)0x00171c50u, next_new_p5092, sizeof(next_new_p5092)) == 0) {
+        dio_text_delta = -0x10;
+    } else {
         capture_error = 1;
         return;
     }
@@ -2056,13 +2090,15 @@ void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *nothrow_tag)
     result = real_new(size, nothrow_tag);
     if (!capture_enabled || !result)
         return result;
-    if ((size != 0x2f0u || caller != MANAGER_NEW_RETURN) &&
-        (size != 0x70u || caller != NEXT_NEW_RETURN))
+    uintptr_t mgr_ret = (uintptr_t)((intptr_t)MANAGER_NEW_RETURN + dio_text_delta);
+    uintptr_t nxt_ret = (uintptr_t)((intptr_t)NEXT_NEW_RETURN + dio_text_delta);
+    if ((size != 0x2f0u || caller != mgr_ret) &&
+        (size != 0x70u || caller != nxt_ret))
         return result;
 
     self = pthread_self();
     pthread_mutex_lock(&pending_lock);
-    if (caller == MANAGER_NEW_RETURN) {
+    if (caller == mgr_ret) {
         for (i = 0; i < PENDING_SLOTS; ++i) {
             if (!pending[i].occupied || pthread_equal(pending[i].thread, self)) {
                 pending[i].thread = self;

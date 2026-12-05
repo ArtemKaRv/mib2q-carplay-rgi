@@ -674,14 +674,25 @@ impl LinkEngine {
         }
     }
 
+    /// The peer's SYN can select a different ID for the file session.
+    pub fn file_transfer_session(&self) -> Option<u8> {
+        let mut sessions = self.lsp.sessions.iter().filter(|session| session.kind == 1);
+        let file = sessions.next()?;
+        let unique = self.lsp.sessions.iter().filter(|session| session.id == file.id).count() == 1;
+        (unique && sessions.next().is_none() && !matches!(file.id, 0 | CONTROL_SESSION_ID))
+            .then_some(file.id)
+    }
+
     fn deliver(&mut self, p: Packet) {
         match p.session_id {
             CONTROL_SESSION_ID => self.events.push_back(Event::Control(p.data)),
+            id if self.file_transfer_session() == Some(id) => {
+                self.events.push_back(Event::FileTransfer(p.data));
+            }
             EA_SESSION_ID if p.data.len() >= 2 => {
                 let stream_id = u16::from_be_bytes([p.data[0], p.data[1]]);
                 self.events.push_back(Event::Ea { stream_id, data: p.data[2..].to_vec() });
             }
-            FILE_TRANSFER_SESSION_ID => self.events.push_back(Event::FileTransfer(p.data)),
             _ => {}
         }
     }

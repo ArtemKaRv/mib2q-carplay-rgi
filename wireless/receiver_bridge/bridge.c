@@ -439,7 +439,8 @@ static int post_first_start(void *manager)
     if(*(uintptr_t *)(address + 0x168u) != 0) goto done;
     if (*(uint32_t *)(address + 0x224u) == 0 ||
         *(uint32_t *)(address + 0x228u) == 0) {
-        ((void (*)(uint32_t *, unsigned int))0x001675a4u)(
+        extern intptr_t mhi2q_dio_text_delta(void);
+        ((void (*)(uint32_t *, unsigned int))((intptr_t)0x001675a4u + mhi2q_dio_text_delta()))(
             dimensions, MHI2Q_BRIDGE_DISPLAY_MODE);
         if (dimensions[0] == 0 || dimensions[1] == 0) goto done;
         *(uint32_t *)(address + 0x224u) = dimensions[0];
@@ -450,8 +451,9 @@ static int post_first_start(void *manager)
         bridge_log("stock display height", (int)dimensions[1]);
     }
     if (__sync_bool_compare_and_swap(&event_posted, 0, 1)) {
+        extern intptr_t mhi2q_dio_text_delta(void);
         bridge_log("posting first StartAirPlay", 1);
-        ((void (*)(void *, int))0x00157460u)(manager, 0);
+        ((void (*)(void *, int))((intptr_t)0x00157460u + mhi2q_dio_text_delta()))(manager, 0);
     }
     result=0;
 done:
@@ -495,7 +497,11 @@ static uint8_t bridge_start(uint32_t generation)
             if (control_server("startServer") != 0)
                 return MHI2Q_RBR_NOT_READY;
             server_stopped = 0;
-        } else if (!event_is_posted() && !probe_info()) {
+        } else if (
+#ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+            !mhi2q_si_environment().enabled &&
+#endif
+            !event_is_posted() && !probe_info()) {
             need_fresh_bonjour = 1;
             if (control_server("startServer") != 0)
                 return MHI2Q_RBR_NOT_READY;
@@ -711,6 +717,7 @@ static void serve_client(int fd)
 #ifdef MHI2Q_BRIDGE_SI_TRANSPORT
     uint8_t metadata[8192];size_t metadata_length=0;
     int iap2_length=0;uint32_t iap2_ack=0;
+    uint8_t tunnel_data[8192];int tunnel_sent=0;uint64_t tunnel_cookie=0;
 #endif
     struct timeval timeout = { 7, 0 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -727,7 +734,8 @@ static void serve_client(int fd)
         mhi2q_si_authorize(mhi2q_si_environment(),(uint32_t)getppid(),version,
                            decoded.operation,decoded.generation,context)) {
         if (decoded.airplay_port == AIRPLAY_PORT) {
-            if(decoded.operation==MHI2Q_RBR_NOW_PLAYING || decoded.operation==MHI2Q_RBR_IAP2) {
+            if(decoded.operation==MHI2Q_RBR_NOW_PLAYING || decoded.operation==MHI2Q_RBR_IAP2 ||
+               decoded.operation==MHI2Q_RBR_IAP2_TUNNEL) {
                 /* No legacy/unbound metadata writes. Parse the complete
                  * bounded body before taking the control lock. */
 #ifdef MHI2Q_BRIDGE_SI_TRANSPORT
@@ -735,7 +743,7 @@ static void serve_client(int fd)
                 struct mhi2q_si_binding b=mhi2q_si_environment();
                 if(version!=3||!b.enabled||!b.valid||read_full(fd,size,2))goto respond;
                 metadata_length=(size_t)size[0]|((size_t)size[1]<<8);
-                if(!metadata_length||metadata_length>sizeof(metadata)||
+               if(!metadata_length||metadata_length>sizeof(metadata)||
                    (decoded.operation==MHI2Q_RBR_NOW_PLAYING&&metadata_length>4096)||read_full(fd,metadata,metadata_length))goto respond;
                 if(!mhi2q_si_authorize(mhi2q_si_environment(),(uint32_t)getppid(),version,
                      decoded.operation,decoded.generation,context))goto respond;
@@ -769,16 +777,21 @@ static void serve_client(int fd)
                     status = bridge_identity(decoded.generation, identity);
                 else if(decoded.operation==MHI2Q_RBR_NOW_PLAYING) {
 #ifdef MHI2Q_BRIDGE_SI_TRANSPORT
-                    if(active && active_generation==decoded.generation && metadata_length) {
+                    if(!active) {
+                        status=MHI2Q_RBR_NOT_READY;
+                    } else if(active_generation==decoded.generation && metadata_length) {
                         int result=mhi2q_now_playing_submit(metadata,metadata_length);
                         status=result<0?MHI2Q_RBR_BAD_REQUEST:result?MHI2Q_RBR_OK:MHI2Q_RBR_NOT_READY;
                     }
 #endif
                 }
-                else if(decoded.operation==MHI2Q_RBR_IAP2 || decoded.operation==MHI2Q_RBR_IAP2_POLL) {
+                else if(decoded.operation==MHI2Q_RBR_IAP2 || decoded.operation==MHI2Q_RBR_IAP2_POLL ||
+                        decoded.operation==MHI2Q_RBR_IAP2_TUNNEL) {
 #ifdef MHI2Q_BRIDGE_SI_TRANSPORT
                     struct mhi2q_si_binding binding=mhi2q_si_environment();
-                    if(version==3&&binding.valid&&binding.enabled&&active&&active_generation==decoded.generation) {
+                    if(!active && version==3 && binding.valid && binding.enabled) {
+                        status=MHI2Q_RBR_NOT_READY;
+                    } else if(version==3&&binding.valid&&binding.enabled&&active&&active_generation==decoded.generation) {
                         if(decoded.operation==MHI2Q_RBR_IAP2&&metadata_length>5) {
                             int (*receive)(unsigned,const uint8_t *,size_t)=dlsym(RTLD_DEFAULT,"mhi2q_wireless_iap2_receive");
                             int result=cp_semantic_input(&semantic_delivery,metadata,metadata_length,receive);
@@ -787,13 +800,26 @@ static void serve_client(int fd)
                             int (*outgoing)(uint8_t *,size_t)=dlsym(RTLD_DEFAULT,"mhi2q_wireless_iap2_outgoing");
                             iap2_length=cp_semantic_output(&semantic_delivery,iap2_ack,outgoing);
                             status=iap2_length>=0&&iap2_length<=512?MHI2Q_RBR_OK:MHI2Q_RBR_NOT_READY;
+                        } else if(decoded.operation==MHI2Q_RBR_IAP2_TUNNEL && metadata_length>=8) {
+                            int (*exchange)(uint64_t,const uint8_t *,size_t,uint64_t *,uint8_t *,size_t,int *)=
+                                dlsym(RTLD_DEFAULT,"mhi2q_wireless_iap2_tunnel");
+                            uint64_t expected=0;
+                            for(unsigned i=0;i<8;++i)expected|=(uint64_t)metadata[i]<<(8*i);
+                            if(exchange){
+                                iap2_length=exchange(expected,metadata+8,metadata_length-8,&tunnel_cookie,
+                                                     tunnel_data,sizeof(tunnel_data),&tunnel_sent);
+                                if(iap2_length>=0 && (size_t)iap2_length<=sizeof(tunnel_data))
+                                    status=MHI2Q_RBR_OK;
+                            }
                         }
                     }
 #endif
                 }
                 else if (decoded.operation==MHI2Q_RBR_STATUS || decoded.operation==MHI2Q_RBR_HEALTH) {
 #ifdef MHI2Q_BRIDGE_STOCK210
-                    if(active && active_generation==decoded.generation) {
+                    if(!active) {
+                        status=MHI2Q_RBR_NOT_READY;
+                    } else if(active_generation==decoded.generation) {
                         observation=hook_control(mhi2q_probe_airplay_server(),
                             decoded.operation==MHI2Q_RBR_STATUS?4:5);
                         status=observation>=0 && observation<=7 ? MHI2Q_RBR_OK:MHI2Q_RBR_NOT_READY;
@@ -812,6 +838,14 @@ respond:
     mhi2q_rbr_encode_response(response, status);
     if(write_full(fd,response,sizeof(response))!=0)return;
 #ifdef MHI2Q_BRIDGE_SI_TRANSPORT
+    if(status==MHI2Q_RBR_OK&&decoded.operation==MHI2Q_RBR_IAP2_TUNNEL) {
+        uint8_t header[11];
+        for(unsigned i=0;i<8;++i)header[i]=(uint8_t)(tunnel_cookie>>(8*i));
+        header[8]=(uint8_t)tunnel_sent;
+        header[9]=(uint8_t)iap2_length;header[10]=(uint8_t)(iap2_length>>8);
+        if(write_full(fd,header,sizeof(header)))return;
+        if(iap2_length>0)(void)write_full(fd,tunnel_data,(size_t)iap2_length);
+    }
     if(status==MHI2Q_RBR_OK&&decoded.operation==MHI2Q_RBR_IAP2_POLL) {
         uint8_t header[6];
         for(unsigned i=0;i<4;++i)header[i]=(uint8_t)(semantic_delivery.output_sequence>>(8*i));
@@ -853,11 +887,22 @@ static void *serve_loop(void *ignored)
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(BRIDGE_PORT);
-    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-        listen(listener, 2) != 0) {
-        bridge_log("listen errno", errno);
-        close(listener);
-        return NULL;
+    {
+        int bound_ok = 0;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0) {
+                bound_ok = 1;
+                break;
+            }
+            if (errno != EADDRINUSE)
+                break;
+            usleep(50000);
+        }
+        if (!bound_ok || listen(listener, 8) != 0) {
+            bridge_log("listen errno", errno);
+            close(listener);
+            return NULL;
+        }
     }
     bridge_log("listening", BRIDGE_PORT);
     for (;;) {

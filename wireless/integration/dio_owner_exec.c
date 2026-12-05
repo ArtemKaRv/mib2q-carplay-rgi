@@ -142,6 +142,8 @@ static int claim_wired(int priority_fd, int owner_fd)
 
     pid_t signaled = 0;
     pid_t drain_attempted = 0;
+    pid_t quiesce_holder = 0;
+    long long quiesce_since = 0;
     long long term_at = 0;
     int sent_kill = 0;
     while (now_ms() < deadline) {
@@ -157,18 +159,31 @@ static int claim_wired(int priority_fd, int owner_fd)
         }
         if (holder != signaled) {
             if (mhi2q_bridge_quiesce_required()) {
+                if (quiesce_holder != holder) {
+                    quiesce_holder = holder;
+                    quiesce_since = now_ms();
+                }
                 int quiesce = mhi2q_bridge_quiesce();
                 if (quiesce != 0) {
-                    /* Only an explicit BUSY permits the wired child to ask
-                     * the receiver to end active media. Other failures keep
-                     * the wireless owner untouched. */
-                    if (quiesce == MHI2Q_RBR_BUSY &&
-                        drain_attempted != holder) {
-                        drain_attempted = holder;
-                        (void)mhi2q_bridge_wired_drain();
+                    /* BUSY means an active wireless session: request clean drain
+                     * on its HTTP queue before continuing to wait for QUIESCE.
+                     * NOT_READY / unreachable for >2s means no active media
+                     * (e.g. prestart sleep or WLAN off): proceed to SIGTERM so
+                     * wired USB CarPlay is never deadlocked by wireless startup. */
+                    if (quiesce == MHI2Q_RBR_BUSY) {
+                        if (drain_attempted != holder) {
+                            drain_attempted = holder;
+                            (void)mhi2q_bridge_wired_drain();
+                        }
+                        pause_short();
+                        continue;
                     }
-                    pause_short();
-                    continue;
+                    if (now_ms() - quiesce_since < 2000) {
+                        pause_short();
+                        continue;
+                    }
+                    fprintf(stderr, "dio_owner_exec: bridge quiesce unavailable (%d) after 2s; signaling holder=%ld\n",
+                            quiesce, (long)holder);
                 }
             }
             if (lock_holder(owner_fd) != holder)

@@ -155,6 +155,11 @@ public class GatedPhoneService implements CombiBAPServicePhone {
                 setComm(CarplayBus.parseText(payload, len));
             }
         });
+        CarplayBus.getInstance().on(CarplayBus.EVT_TEL_CALLS, new CarplayBus.Listener() {
+            public void onFrame(int type, int flags, byte[] payload, int len) {
+                onCarPlayCalls(decodeWirelessCalls(CarplayBus.parseText(payload, len)));
+            }
+        });
     }
 
     /** Wraps once: a second registration must not stack wrappers. */
@@ -168,6 +173,27 @@ public class GatedPhoneService implements CombiBAPServicePhone {
         GatedPhoneService g;
         synchronized (GatedPhoneService.class) { g = instance; }
         if (g != null) g.setCalls(cs);
+    }
+
+    private static CallState[] decodeWirelessCalls(CarplayBus.Data data) {
+        int count = Math.max(0, Math.min(8, data.num("call.count", 0)));
+        CallState[] snapshot = new CallState[count];
+        for (int i = 0; i < count; i++) {
+            String key = "call." + i + ".";
+            int wire = data.num(key + "status", 0);
+            int state;
+            switch (wire) {
+                case 1: case 2: case 3: state = DSI_CONNECTING; break;
+                case 4: state = DSI_ACTIVE; break;
+                case 5: state = DSI_HOLDING; break;
+                default: continue;
+            }
+            int wireDirection = data.num(key + "direction", 0);
+            int direction = wireDirection == 1 ? DSI_INCOMING : wireDirection == 2 ? 1 : 2;
+            snapshot[i] = new CallState(data.str(key + "number", ""), data.str(key + "name", ""),
+                                        state, direction, data.str(key + "uuid", ""));
+        }
+        return snapshot;
     }
 
     /** True while at least one CarPlay call is ringing, dialing, active, or held. */

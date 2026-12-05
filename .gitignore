@@ -76,3 +76,4 @@ install_MoreIncredibleBash/mod/carplay/carplay_child.json
 
 # Obsidian per-user UI state (open panes, last file) — changes on every open
 docs/.obsidian/
+/ai

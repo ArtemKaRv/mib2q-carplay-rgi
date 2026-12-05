@@ -86,6 +86,7 @@
                                         /* battery (0-100, -1 unknown) and    */
                                         /* charging (0 off/1 charging/2 full, */
                                         /* -1 unknown) from PowerUpdate 0xAE01 */
+#define EVT_TEL_CALLS           0x0042  /* sticky wireless 0x4155 call snapshot */
 
 /* ============================================================
  * Command types (Java -> Hook)

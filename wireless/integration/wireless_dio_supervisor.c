@@ -101,13 +101,15 @@ static int stop_owner(pid_t owner)
         return 0;
     if (mhi2q_bridge_quiesce_required()) {
         int attempt;
+        int last_rc = -1;
         for (attempt = 0; attempt < 5; ++attempt) {
-            if (mhi2q_bridge_quiesce() == 0)
+            last_rc = mhi2q_bridge_quiesce();
+            if (last_rc == 0)
                 break;
             pause_ms(100);
         }
-        if (attempt == 5) {
-            fprintf(stderr, "[wireless-dio] bridge quiesce not confirmed; owner remains running\n");
+        if (attempt == 5 && last_rc == MHI2Q_RBR_BUSY) {
+            fprintf(stderr, "[wireless-dio] active wireless session; owner remains running\n");
             return -1;
         }
     }

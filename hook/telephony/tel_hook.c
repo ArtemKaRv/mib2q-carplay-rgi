@@ -49,7 +49,8 @@ DEFINE_LOG_MODULE(TELEPHONY);
 #define TEL_CMD_END             4       /* [u8 action]: 0 end, 1 end all */
 #define TEL_CMD_SWAP            5       /* [u8 ignored]: SwapCalls has no params */
 
-static const uint16_t tel_msg_filter[] = { MSG_START_CALL_STATE, MSG_COMM_UPDATE, MSG_LIST_UPDATE,
+static const uint16_t tel_msg_filter[] = { MSG_START_CALL_STATE, IAP2_MSG_CALL_STATE_UPDATE,
+                                           MSG_COMM_UPDATE, MSG_LIST_UPDATE,
                                            MSG_START_POWER_UPDATES, MSG_POWER_UPDATE };
 
 static pthread_mutex_t tel_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -59,6 +60,14 @@ static bool tel_power_requested;        /* once per Identify cycle */
 static uint8_t tel_power_union[96];
 static size_t tel_power_union_len;
 static bool tel_battery_enabled;        /* IAP2_PHONE_BATTERY, read at init */
+
+#if HOOK_WIRELESS
+struct tel_call {
+    char number[TEL_TEXT_MAX], name[TEL_TEXT_MAX], uuid[TEL_TEXT_MAX];
+    uint8_t status, direction;
+};
+static struct tel_call wireless_calls[8];
+#endif
 
 /* On by value: unset, "", 0, off, false, no = off (an exported "0" means off). */
 static bool tel_env_on(const char* name, bool def) {
@@ -253,6 +262,86 @@ size_t tel_build_power_union(const uint8_t* stock, size_t stock_len, uint8_t* ou
 
 /* ---------------- bus ---------------- */
 
+#if HOOK_WIRELESS
+static void publish_wireless_calls(const iap2_frame_t *frame) {
+    struct tel_call update = {0};
+    unsigned fields = 0;
+    if (frame) {
+        size_t offset = 0;
+        while (offset < frame->payload_len) {
+            iap2_tlv_t t;
+            if (!iap2_parse_tlv(frame->payload + offset, frame->payload_len - offset, &t)) return;
+            offset += t.len;
+            if (t.id > 4) continue;
+            if (fields & (1u << t.id)) return;
+            fields |= 1u << t.id;
+            switch (t.id) {
+            case 0: copy_str(update.number, &t); break;
+            case 1: copy_str(update.name, &t); break;
+            case 2:
+                if (t.value_len != 1 || t.value[0] > 5) return;
+                update.status = t.value[0];
+                break;
+            case 3:
+                if (t.value_len != 1) return;
+                update.direction = t.value[0];
+                break;
+            case 4: copy_str(update.uuid, &t); break;
+            }
+        }
+        if (!(fields & (1u << 2)) || (!update.uuid[0] && !update.number[0])) return;
+    }
+    pthread_mutex_lock(&tel_lock);
+    if (!frame) {
+        memset(wireless_calls, 0, sizeof(wireless_calls));
+    } else {
+        struct tel_call *match = NULL, *available = NULL;
+        for (unsigned i = 0; i < sizeof(wireless_calls) / sizeof(*wireless_calls); ++i) {
+            struct tel_call *entry = &wireless_calls[i];
+            if (!entry->status) {
+                if (!available) available = entry;
+            } else if (entry->uuid[0] && update.uuid[0]) {
+                if (!strcmp(entry->uuid, update.uuid)) { match = entry; break; }
+            } else if (update.number[0] && !strcmp(entry->number, update.number) &&
+                       (!update.direction || entry->direction == update.direction)) {
+                match = entry;
+            }
+        }
+        if (!match && update.status) match = available;
+        if (match) {
+            if (!update.status) memset(match, 0, sizeof(*match));
+            else {
+                match->status = update.status;
+                if (fields & 1u) memcpy(match->number, update.number, sizeof(update.number));
+                if (fields & 2u) memcpy(match->name, update.name, sizeof(update.name));
+                if (fields & 8u) match->direction = update.direction;
+                if (update.uuid[0]) memcpy(match->uuid, update.uuid, sizeof(update.uuid));
+            }
+        }
+    }
+    char key[32];
+    bus_text_builder_t b;
+    if (bus_text_begin_heap(&b, "wireless_calls", 8192) != HOOK_OK) {
+        pthread_mutex_unlock(&tel_lock);
+        return;
+    }
+    unsigned count = 0;
+    for (unsigned i = 0; i < sizeof(wireless_calls) / sizeof(*wireless_calls); ++i) {
+        const struct tel_call *entry = &wireless_calls[i];
+        if (!entry->status) continue;
+        snprintf(key, sizeof(key), "call.%u.number", count); bus_text_str(&b, key, entry->number);
+        snprintf(key, sizeof(key), "call.%u.name", count); bus_text_str(&b, key, entry->name);
+        snprintf(key, sizeof(key), "call.%u.uuid", count); bus_text_str(&b, key, entry->uuid);
+        snprintf(key, sizeof(key), "call.%u.status", count); bus_text_int(&b, key, entry->status);
+        snprintf(key, sizeof(key), "call.%u.direction", count); bus_text_int(&b, key, entry->direction);
+        ++count;
+    }
+    bus_text_int(&b, "call.count", count);
+    bus_send_text(EVT_TEL_CALLS, BUS_FLAG_STICKY, &b);
+    pthread_mutex_unlock(&tel_lock);
+}
+#endif
+
 static void add_list(bus_text_builder_t* b, const char* p, const tel_entry_t* e, size_t n,
                      bool recents) {
     char key[24];
@@ -344,23 +433,29 @@ static void tel_on_cmd(uint16_t type, uint8_t flags, const uint8_t* p, uint32_t 
 
 /* ---------------- module ---------------- */
 
-static bool tel_on_message(hook_context_t* ctx, const iap2_frame_t* f) {
-    if (ctx->direction == MSG_DIR_OUTGOING && f->msgid == MSG_START_CALL_STATE) {
-        uint8_t payload[128];
-        size_t n;
-        bool send;
+static void tel_request_lists(void) {
+    uint8_t payload[128];
+    pthread_mutex_lock(&tel_lock);
+    bool send = !tel_lists_requested;
+    tel_lists_requested = true;
+    pthread_mutex_unlock(&tel_lock);
+    if (!send) return;
+    size_t n = tel_build_start_list_updates(payload, sizeof(payload), TEL_LIST_MAX, TEL_LIST_MAX);
+    if (!n || hook_inject_message(MSG_START_LIST_UPDATES, payload, n) != HOOK_OK) {
+        LOG_WARN(LOG_MODULE, "StartListUpdates not queued");
         pthread_mutex_lock(&tel_lock);
-        send = !tel_lists_requested;
-        tel_lists_requested = true;
+        tel_lists_requested = false;
         pthread_mutex_unlock(&tel_lock);
-        if (!send) return false;
-        n = tel_build_start_list_updates(payload, sizeof(payload), TEL_LIST_MAX, TEL_LIST_MAX);
-        if (!n || hook_inject_message(MSG_START_LIST_UPDATES, payload, n) != HOOK_OK) {
-            LOG_WARN(LOG_MODULE, "StartListUpdates not queued");
-            pthread_mutex_lock(&tel_lock);
-            tel_lists_requested = false;        /* next stock 0x4154 retries */
-            pthread_mutex_unlock(&tel_lock);
-        }
+    }
+}
+
+static bool tel_on_message(hook_context_t* ctx, const iap2_frame_t* f) {
+#if HOOK_WIRELESS
+    if (ctx->direction == MSG_DIR_INCOMING && f->msgid == IAP2_MSG_CALL_STATE_UPDATE &&
+        cp_dio_owner_is_wireless()) publish_wireless_calls(f);
+#endif
+    if (ctx->direction == MSG_DIR_OUTGOING && f->msgid == MSG_START_CALL_STATE) {
+        tel_request_lists();
     } else if (ctx->direction == MSG_DIR_INCOMING && f->msgid == MSG_COMM_UPDATE) {
         tel_comm_t upd;
         if (tel_parse_comm_update(f->payload, f->payload_len, &upd)) publish_comm(&upd, NULL);
@@ -438,6 +533,28 @@ static bool tel_on_message(hook_context_t* ctx, const iap2_frame_t* f) {
 
 static void tel_on_state(hook_context_t* ctx, int event, void* data) {
     (void)ctx; (void)data;
+#if HOOK_WIRELESS
+    if (cp_dio_owner_is_wireless() && (event == HOOK_EVENT_AUTH_DONE || event == HOOK_EVENT_RESYNC)) {
+        static const uint8_t comm[] = {
+            0, 4, 0, 0, 0, 4, 0, 1, 0, 4, 0, 2, 0, 4, 0, 4, 0, 4, 0, 5, 0, 4, 0, 9
+        };
+        static const uint8_t power[] = {0, 4, 0, 5, 0, 4, 0, 6};
+        publish_wireless_calls(NULL);
+        pthread_mutex_lock(&tel_lock);
+        tel_lists_requested = false;
+        pthread_mutex_unlock(&tel_lock);
+        tel_request_lists();
+        if (hook_inject_message(IAP2_MSG_COMMUNICATION_START, comm, sizeof(comm)) != HOOK_OK)
+            LOG_WARN(LOG_MODULE, "StartCommunicationsUpdate not queued");
+        if (hook_inject_message(IAP2_MSG_CALL_STATE_START, NULL, 0) != HOOK_OK)
+            LOG_WARN(LOG_MODULE, "StartCallStateUpdates not queued");
+        if (tel_battery_enabled &&
+            hook_inject_message(MSG_START_POWER_UPDATES, power, sizeof(power)) != HOOK_OK)
+            LOG_WARN(LOG_MODULE, "StartPowerUpdates not queued");
+    }
+    if (cp_dio_owner_is_wireless() && event == HOOK_EVENT_DISCONNECT)
+        publish_wireless_calls(NULL);
+#endif
     if (event == HOOK_EVENT_IDENTIFY_START || event == HOOK_EVENT_DISCONNECT) {
         pthread_mutex_lock(&tel_lock);
         tel_lists_requested = false;
@@ -452,6 +569,9 @@ static void tel_on_state(hook_context_t* ctx, int event, void* data) {
 static void tel_init(void) {
     bus_set_sticky(EVT_TEL_LISTS, true);
     bus_set_sticky(EVT_TEL_COMM, true);
+#if HOOK_WIRELESS
+    if (cp_dio_owner_is_wireless()) bus_set_sticky(EVT_TEL_CALLS, true);
+#endif
     bus_on(CMD_TEL, tel_on_cmd, NULL);
     tel_battery_enabled = tel_env_on("IAP2_PHONE_BATTERY", true);
     publish_lists(NULL);                        /* known baseline for Java */

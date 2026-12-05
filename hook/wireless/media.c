@@ -4,6 +4,8 @@
 #include "media.h"
 #include "stock210_abi.h"
 #include "audio_stream.h"
+#include "mainhigh_rtcp.h"
+#include "mainhigh_relay.h"
 #include "../audio/buffered_wireless.h"
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,6 +20,7 @@ DEFINE_LOG_MODULE(WMEDIA);
 #endif
 #define HISTORY 32
 #define FRAME_LIMIT (16u * 1024u * 1024u)
+#define IAP2_LINK_BYTES 8192u
 
 enum { S_EVENT_CLIENT=704, S_MAIN=720, S_ALT=2896, S_SCREEN=5140,
        SCREEN_HEADER=72, SCREEN_AES_VALID=484, NET_READ=20 };
@@ -28,6 +31,15 @@ struct media_stream {
     uint8_t read_key[32], write_key[32];
     uint16_t send_sequence;
     int sequence_set;
+    uint16_t peer_control_port;
+    cp_mainhigh_rtcp_t *rtcp;
+    cp_mainhigh_relay *relay;
+    uint16_t rx_sequence;
+    uint32_t rx_timestamp, rx_ssrc;
+    unsigned rx_frames;
+    int rx_started;
+    uint64_t rx_packets, rx_missing, rx_reordered, rx_clock_jumps;
+    uint64_t rx_header_errors, rx_auth_errors, rx_queue_errors, rx_repairs;
 };
 struct media_session {
     void *owner, *session;
@@ -37,6 +49,9 @@ struct media_session {
     struct media_stream streams[STREAMS];
     uint64_t used[HISTORY];
     unsigned used_count;
+    uint8_t *iap2_input;
+    size_t iap2_length;
+    int iap2_proposed, iap2_tx_busy;
 };
 static struct media_session sessions[SESSIONS];
 static pthread_mutex_t media_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -109,6 +124,77 @@ static void set_number(void *dict,const char *name,int64_t n)
 { void *k=key(name); if(k){cf.set_integer(dict,k,n);cf.release(k);} }
 static void *stream_array(void *dict)
 { void *a=get(dict,"streams"); return a && cf.type(a)==cf.array_type()?a:NULL; }
+
+static struct {
+    void *(*retain)(const void *);
+    void *(*dict)(void *,long,const void *,const void *);
+    void (*set)(void *,const void *,const void *);
+    void *(*data)(void *,const uint8_t *,long);
+    uint32_t (*data_type)(void);
+    unsigned char (*equal)(const void *,const void *);
+    void *(*queue)(void *);
+    void (*enqueue)(void *,void *,void (*)(void *));
+    int (*send)(void *,void *,void *,void *);
+    const void *key_callbacks,*value_callbacks;
+    int ready;
+} iap2_cf;
+static pthread_once_t iap2_once=PTHREAD_ONCE_INIT;
+static void resolve_iap2(void)
+{
+#define IAP2_SYM(member,name) *(void **)(&iap2_cf.member)=dlsym(RTLD_NEXT,name); if(!iap2_cf.member)return
+    IAP2_SYM(retain,"CFRetain"); IAP2_SYM(dict,"CFDictionaryCreateMutable");
+    IAP2_SYM(set,"CFDictionarySetValue"); IAP2_SYM(data,"CFDataCreate");
+    IAP2_SYM(data_type,"CFDataGetTypeID"); IAP2_SYM(equal,"CFEqual");
+    IAP2_SYM(queue,"AirPlayReceiverSessionGetDispatchQueue");
+    IAP2_SYM(enqueue,"dispatch_async_f"); IAP2_SYM(send,"AirPlayReceiverSessionSendCommand");
+    IAP2_SYM(key_callbacks,"kCFLDictionaryKeyCallBacksCFLTypes");
+    IAP2_SYM(value_callbacks,"kCFLDictionaryValueCallBacksCFLTypes");
+#undef IAP2_SYM
+    iap2_cf.ready=1;
+}
+static int iap2_enabled(void)
+{
+    const char *value=getenv("MHI2Q_CP_WIFI_IAP2");
+    if(!value || strcmp(value,"1")) return 0;
+    pthread_once(&iap2_once,resolve_iap2);
+    return iap2_cf.ready;
+}
+static int iap2_offered(void *request)
+{
+    void *features=get(request,"features");
+    if(!features || cf.type(features)!=cf.array_type())return 0;
+    void *feature=key("iAPChannel");
+    if(!feature)return 0;
+    int found=0;
+    for(long i=0,n=cf.count(features);i<n && i<64 && !found;++i){
+        void *entry=cf.at(features,i);
+        found=entry && iap2_cf.equal(entry,feature);
+    }
+    cf.release(feature);
+    return found;
+}
+
+static void audio_receive_buffer(int fd,int64_t port)
+{
+    struct sockaddr_in address;
+    socklen_t length=sizeof(address);
+    if(fd<=2 || port<=0 || port>65535 ||
+       getsockname(fd,(struct sockaddr *)&address,&length)!=0 ||
+       length!=sizeof(address) || address.sin_family!=AF_INET ||
+       ntohs(address.sin_port)!=(uint16_t)port) return;
+    static const int sizes[]={768*1024,384*1024,192*1024};
+    int before=0,after=0;
+    length=sizeof(before);
+    (void)getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&before,&length);
+    for(unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i){
+        if(before>=sizes[i] ||
+           setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&sizes[i],sizeof(sizes[i]))==0) break;
+    }
+    length=sizeof(after);
+    (void)getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&after,&length);
+    LOG_WARN(LOG_MODULE,"MainHigh UDP dataPort=%lld receiveBuffer=%d -> %d bytes",
+             (long long)port,before,after);
+}
 int cp_media_enabled(void)
 { const char *s=getenv("MHI2Q_CP_WIRELESS_MEDIA"); return s && !strcmp(s,"1"); }
 int cp_media_available(void)
@@ -189,6 +275,34 @@ uint64_t cp_media_audio_format(void *jitter)
             format=sessions[i].streams[j].audio_format;
     pthread_mutex_unlock(&media_lock);
     return format;
+}
+/* Native stock210 jitter fields, verified in MU1329 RTPJitterBufferRead:
+ * sample cursor at +1520 and prebuffer flag at +1537. */
+static cp_mainhigh_relay *mainhigh_for_jitter(void *jitter)
+{
+    for(unsigned i=0;i<SESSIONS;++i)
+        if(sessions[i].owner && sessions[i].streams[0].active &&
+           (uint8_t *)sessions[i].session+S_MAIN+32==(uint8_t *)jitter)
+            return sessions[i].streams[0].relay;
+    return NULL;
+}
+int cp_media_mainhigh_native(void *jitter)
+{
+    pthread_mutex_lock(&media_lock);
+    int active=mainhigh_for_jitter(jitter)!=NULL;
+    pthread_mutex_unlock(&media_lock);
+    return active;
+}
+void cp_media_mainhigh_clock(void *jitter,int reset)
+{
+    pthread_mutex_lock(&media_lock);
+    cp_mainhigh_relay *relay=mainhigh_for_jitter(jitter);
+    if(relay){
+        if(reset)cp_mainhigh_relay_reset(relay);
+        else if(!((const uint8_t *)jitter)[1537])
+            cp_mainhigh_relay_played(relay,cp210_get(jitter,1520));
+    }
+    pthread_mutex_unlock(&media_lock);
 }
 static int slot_for(int type) {
 #ifdef MHI2Q_WIRELESS_ALT
@@ -289,6 +403,11 @@ int cp_media_prepare(void *owner,void *session,void *request,cp_pair_connection 
         }
         memset(s,0,sizeof(*s));s->wire_type=type;s->type=type==102?100:type;
         s->id=id;s->active=1;s->audio_format=format;
+        if(type==102){
+            int cp_err=0;
+            int64_t cp=number(desc,"controlPort",&cp_err);
+            if(!cp_err && cp>0 && cp<=65535) s->peer_control_port=(uint16_t)cp;
+        }
         err=derive_stream(pair,s);if(err)goto exit;
         if(media_generation==UINT64_MAX){err=kStateErr;goto exit;}
         s->generation=++media_generation;
@@ -307,6 +426,30 @@ exit:
     if(err)LOG_WARN(LOG_MODULE,"SETUP crypto rejected status=%d%s",err,ap_status(err));
     return err;
 }
+static cp_mainhigh_relay *start_mainhigh_relay(struct media_session *m,int native_fd,int64_t port)
+{
+    const char *flag=getenv("MHI2Q_CP_MAINHIGH_RELAY");
+    if(!flag || strcmp(flag,"1"))return NULL;
+    struct sockaddr_in local,peer,native;
+    socklen_t l=sizeof(local),p=sizeof(peer),n=sizeof(native);
+    int ctrl=(int)cp210_get(m->owner,CP210_CNX_FD);
+    if(native_fd<=2 || port<=0 || port>65535 ||
+       getsockname(ctrl,(struct sockaddr *)&local,&l)!=0 ||
+       getpeername(ctrl,(struct sockaddr *)&peer,&p)!=0 ||
+       getsockname(native_fd,(struct sockaddr *)&native,&n)!=0 ||
+       l!=sizeof(local) || p!=sizeof(peer) || n!=sizeof(native) ||
+       local.sin_family!=AF_INET || peer.sin_family!=AF_INET || native.sin_family!=AF_INET ||
+       ntohs(native.sin_port)!=(uint16_t)port ||
+       (native.sin_addr.s_addr!=htonl(INADDR_ANY) && native.sin_addr.s_addr!=htonl(INADDR_LOOPBACK))){
+        LOG_WARN(LOG_MODULE,"MainHigh relay unavailable on the negotiated sockets; using direct audio");
+        return NULL;
+    }
+    struct media_stream *s=&m->streams[0];
+    cp_mainhigh_relay *relay=cp_mainhigh_relay_start(s->audio_format,s->read_key,local.sin_addr,
+                                                    peer.sin_addr,(uint16_t)port,s->rtcp);
+    if(!relay)LOG_WARN(LOG_MODULE,"MainHigh relay could not bind or start; using direct audio");
+    return relay;
+}
 void cp_media_setup_response(hook_setup_ctx_t *setup)
 {
     struct media_session *m;
@@ -314,14 +457,53 @@ void cp_media_setup_response(hook_setup_ctx_t *setup)
     m=find_session(setup->session);
     if(m && !setup->result)m->timing_fd=(int)cp210_get(setup->session,5076);
     if(m && !setup->result && setup->response){
+        if(iap2_enabled() && iap2_offered(setup->request))m->iap2_proposed=1;
         void *a=stream_array(setup->response);
         long i,n=a?cf.count(a):0;
         for(i=0;i<n;++i){
             void *desc=cf.at(a,i);
             int slot=slot_for((int)number(desc,"type",NULL));
             if(slot>=0 && m->streams[slot].active) {
+                if(m->streams[slot].wire_type==110 && m->iap2_proposed && !m->iap2_input){
+                    m->iap2_input=malloc(IAP2_LINK_BYTES);
+                    if(m->iap2_input)LOG_WARN(LOG_MODULE,"Wi-Fi iAP2 event link armed after screen SETUP");
+                }
                 set_number(desc,"streamConnectionID",(int64_t)m->streams[slot].id);
                 set_number(desc,"type",m->streams[slot].wire_type);
+                if(m->streams[slot].wire_type==102 && cp_wireless_audio_enabled()){
+                    int data_fd=(int)cp210_get((uint8_t *)m->session+S_MAIN,16);
+                    audio_receive_buffer(data_fd,number(desc,"dataPort",NULL));
+                    const char *rtcp_env = getenv("MHI2Q_CP_MAINHIGH_RTCP");
+                    if(rtcp_env && !strcmp(rtcp_env, "1")){
+                        if(!m->streams[slot].rtcp){
+                            m->streams[slot].rtcp=cp_mainhigh_rtcp_start(
+                                m->streams[slot].generation,m->streams[slot].peer_control_port);
+                            struct sockaddr_in peer;
+                            socklen_t peer_len=sizeof(peer);
+                            int fd=(int)cp210_get(m->owner,CP210_CNX_FD);
+                            if(getpeername(fd,(struct sockaddr *)&peer,&peer_len)==0 &&
+                               peer_len==sizeof(peer))
+                                cp_mainhigh_rtcp_set_peer(m->streams[slot].rtcp,&peer);
+                            cp_audio_geometry geometry;
+                            if(cp_audio_geometry_for(m->streams[slot].audio_format,&geometry)==0)
+                                m->streams[slot].rx_frames=geometry.frames;
+                        }
+                        uint16_t lp=cp_mainhigh_rtcp_local_port(m->streams[slot].rtcp);
+                        if(lp) set_number(desc,"controlPort",(int64_t)lp);
+                    }
+                    if(!m->streams[slot].relay)
+                        m->streams[slot].relay=start_mainhigh_relay(m,data_fd,number(desc,"dataPort",NULL));
+                    if(m->streams[slot].relay)
+                        set_number(desc,"dataPort",cp_mainhigh_relay_port(m->streams[slot].relay));
+                }
+                if(m->streams[slot].wire_type!=110 && m->streams[slot].wire_type!=111) {
+                    LOG_WARN(LOG_MODULE,"SETUP audio resp wire=%d fmt=%#llx dataPort=%lld controlPort=%lld peerCtrl=%u",
+                             m->streams[slot].wire_type,
+                             (unsigned long long)m->streams[slot].audio_format,
+                             (long long)number(desc,"dataPort",NULL),
+                             (long long)number(desc,"controlPort",NULL),
+                             (unsigned)m->streams[slot].peer_control_port);
+                }
             }
         }
     }
@@ -332,20 +514,41 @@ void cp_media_setup_response(hook_setup_ctx_t *setup)
 void cp_media_teardown_request(void *session,void *request,int reason)
 {
     (void)reason;
-    if(!request || !cp_wireless_audio_enabled())return;
+    if(!cp_wireless_audio_enabled())return;
     pthread_mutex_lock(&media_lock);
     struct media_session *m=find_session(session);
     if(m && m->streams[0].active && m->streams[0].wire_type==102){
-        void *array=stream_array(request);long n=array?cf.count(array):0;
+        if(!request)cp_mainhigh_relay_pause(m->streams[0].relay);
+        void *array=request?stream_array(request):NULL;long n=array?cf.count(array):0;
         for(long i=0;i<n;++i){void *desc=cf.at(array,i);
-            if(number(desc,"type",NULL)==102)set_number(desc,"type",100);
+            int64_t type=number(desc,"type",NULL);
+            if(type==100 || type==102)cp_mainhigh_relay_pause(m->streams[0].relay);
+            if(type==102)set_number(desc,"type",100);
         }
     }
     pthread_mutex_unlock(&media_lock);
 }
+static void audio_rtp_summary(const struct media_stream *s)
+{
+    if(s->wire_type!=102 || !s->active || s->relay) return;
+    cp_mainhigh_rtcp_stats_t rtcp={0};
+    cp_mainhigh_rtcp_get_stats(s->rtcp,&rtcp);
+    LOG_WARN(LOG_MODULE,
+             "MainHigh RTP rx=%llu missing=%llu reordered=%llu adjacentTimestampJumps=%llu headerErrors=%llu authErrors=%llu queueErrors=%llu peer=%d sync=%llu resentRequested=%llu resentReceived=%llu resentAuthenticated=%llu",
+             (unsigned long long)s->rx_packets,(unsigned long long)s->rx_missing,
+             (unsigned long long)s->rx_reordered,(unsigned long long)s->rx_clock_jumps,
+             (unsigned long long)s->rx_header_errors,(unsigned long long)s->rx_auth_errors,
+             (unsigned long long)s->rx_queue_errors,rtcp.peer_known,
+             (unsigned long long)rtcp.sync_packets,(unsigned long long)rtcp.retransmit_requests_sent,
+             (unsigned long long)rtcp.retransmit_responses_rx,(unsigned long long)s->rx_repairs);
+}
 void cp_media_teardown(void *session,void *request,int reason)
 {
     unsigned i;
+    cp_mainhigh_rtcp_t *to_stop[STREAMS];
+    cp_mainhigh_relay *relays[STREAMS];
+    unsigned stop_count=0;
+    unsigned relay_count=0;
     (void)reason;
     struct media_ticket ticket=media_capture(session,0);
     if(!ticket.session)return;
@@ -356,20 +559,149 @@ void cp_media_teardown(void *session,void *request,int reason)
             int stopped=!request;
             if(request){void *a=stream_array(request);long j,n=a?cf.count(a):0;
                 for(j=0;j<n;++j)if(number(cf.at(a,j),"type",NULL)==m->streams[i].type)stopped=1;}
-            if(stopped && (!request || m->streams[i].generation==ticket.streams[i]))
+            if(stopped && (!request || m->streams[i].generation==ticket.streams[i])){
+                audio_rtp_summary(&m->streams[i]);
+                if(m->streams[i].relay)relays[relay_count++]=m->streams[i].relay;
+                if(m->streams[i].rtcp) to_stop[stop_count++]=m->streams[i].rtcp;
                 erase(&m->streams[i],sizeof(m->streams[i]));
+            }
         }
-        if(!request){m->retired=1;erase(m->event_read,32);erase(m->event_write,32);}
+        if(!request){
+            m->retired=1;erase(m->event_read,32);erase(m->event_write,32);
+            free(m->iap2_input);m->iap2_input=NULL;m->iap2_length=0;
+        }
     }
     media_mutation_unlock();
+    for(i=0;i<relay_count;++i)cp_mainhigh_relay_stop(relays[i]);
+    for(i=0;i<stop_count;++i) cp_mainhigh_rtcp_stop(to_stop[i]);
 }
 void cp_media_forget(void *owner)
 {
+    unsigned i;
+    cp_mainhigh_rtcp_t *to_stop[STREAMS];
+    cp_mainhigh_relay *relays[STREAMS];
+    unsigned stop_count=0;
+    unsigned relay_count=0;
     struct media_ticket ticket=media_capture(owner,1);
     if(!ticket.session)return;
     media_mutation_lock();
-    if(media_matches(ticket))erase(ticket.session,sizeof(*ticket.session));
+    if(media_matches(ticket)){
+        for(i=0;i<STREAMS;++i){
+            audio_rtp_summary(&ticket.session->streams[i]);
+            if(ticket.session->streams[i].relay)relays[relay_count++]=ticket.session->streams[i].relay;
+            if(ticket.session->streams[i].rtcp) to_stop[stop_count++]=ticket.session->streams[i].rtcp;
+        }
+        free(ticket.session->iap2_input);
+        erase(ticket.session,sizeof(*ticket.session));
+    }
     media_mutation_unlock();
+    for(i=0;i<relay_count;++i)cp_mainhigh_relay_stop(relays[i]);
+    for(i=0;i<stop_count;++i) cp_mainhigh_rtcp_stop(to_stop[i]);
+}
+
+/* Incoming virtual link bytes are accepted only on an encrypted AirPlay
+ * control connection, from the paired owner that performed screen SETUP. */
+int cp_media_iap2_request(void *owner,void *message)
+{
+    if(!cp_media_available() || !iap2_enabled())return 0;
+    size_t length=cp210_get(message,CP210_MSG_BODY_OFFSET);
+    if(!length || length>IAP2_LINK_BYTES+1024u)return 0;
+    int err=0,status=0;
+    void *plist=cf.parse(cp210_ptr(message,CP210_MSG_BODY_PTR),length,1,cf.dict_type(),&err);
+    if(!plist)return 0;
+    void *type=get(plist,"type"),*expected=key("iAPSendMessage");
+    if(type && expected && iap2_cf.equal(type,expected)){
+        void *data=get(get(plist,"params"),"data");
+        long n=data && cf.type(data)==iap2_cf.data_type()?cf.length(data):0;
+        status=400;
+        if(n>0 && n<=IAP2_LINK_BYTES){
+            status=503;
+            pthread_mutex_lock(&media_lock);
+            for(unsigned i=0;i<SESSIONS;++i){
+                struct media_session *m=&sessions[i];
+                if(m->owner!=owner || m->retired || !m->iap2_input)continue;
+                if((size_t)n<=IAP2_LINK_BYTES-m->iap2_length){
+                    memcpy(m->iap2_input+m->iap2_length,cf.bytes(data),(size_t)n);
+                    m->iap2_length+=(size_t)n;
+                    status=200;
+                }
+                break;
+            }
+            pthread_mutex_unlock(&media_lock);
+        }
+    }
+    if(expected)cf.release(expected);
+    cf.release(plist);
+    return status;
+}
+
+struct iap2_command { void *session,*dict; uint64_t generation; };
+static void iap2_send_on_queue(void *arg)
+{
+    struct iap2_command *work=arg;
+    pthread_mutex_lock(&media_lock);
+    struct media_session *m=find_session(work->session);
+    int current=m && !m->retired && m->iap2_input && m->generation==work->generation;
+    pthread_mutex_unlock(&media_lock);
+    if(current && cp210_ptr(work->session,S_EVENT_CLIENT))
+        (void)iap2_cf.send(work->session,work->dict,NULL,NULL);
+    pthread_mutex_lock(&media_lock);
+    m=find_session(work->session);
+    if(m && m->generation==work->generation)m->iap2_tx_busy=0;
+    pthread_mutex_unlock(&media_lock);
+    cf.release(work->dict);
+    cf.release(work->session);
+    free(work);
+}
+static int iap2_enqueue(struct media_session *m,const uint8_t *bytes,size_t length)
+{
+    if(m->iap2_tx_busy)return 0;
+    void *queue=iap2_cf.queue(m->session);
+    if(!queue)return 0;
+    void *command=iap2_cf.dict(NULL,0,iap2_cf.key_callbacks,iap2_cf.value_callbacks);
+    void *params=iap2_cf.dict(NULL,0,iap2_cf.key_callbacks,iap2_cf.value_callbacks);
+    void *data=iap2_cf.data(NULL,bytes,(long)length);
+    void *type_key=key("type"),*type=key("iAPSendMessage"),*params_key=key("params"),*data_key=key("data");
+    struct iap2_command *work=malloc(sizeof(*work));
+    int queued=0;
+    if(work && command && params && data && type_key && type && params_key && data_key){
+        iap2_cf.set(params,data_key,data);
+        iap2_cf.set(command,type_key,type);
+        iap2_cf.set(command,params_key,params);
+        work->session=iap2_cf.retain(m->session);
+        work->dict=iap2_cf.retain(command);
+        work->generation=m->generation;
+        m->iap2_tx_busy=1;
+        iap2_cf.enqueue(queue,work,iap2_send_on_queue);
+        queued=1;
+    }else free(work);
+    void *release[]={command,params,data,type_key,type,params_key,data_key};
+    for(unsigned i=0;i<sizeof(release)/sizeof(*release);++i)if(release[i])cf.release(release[i]);
+    return queued;
+}
+
+/* The SI-authorized loopback bridge exchanges raw link bytes. A stale
+ * transport cookie can poll the replacement but cannot transmit into it. */
+HOOK_EXPORT int mhi2q_wireless_iap2_tunnel(uint64_t cookie,const uint8_t *tx,size_t tx_length,
+    uint64_t *current,uint8_t *rx,size_t capacity,int *sent)
+{
+    int result=0;
+    *current=0;*sent=0;
+    pthread_mutex_lock(&media_lock);
+    for(unsigned i=0;i<SESSIONS;++i){
+        struct media_session *m=&sessions[i];
+        if(!m->owner || m->retired || !m->iap2_input || !cp210_ptr(m->session,S_EVENT_CLIENT))continue;
+        *current=m->generation;
+        if(tx_length && tx_length<=IAP2_LINK_BYTES && cookie==*current)*sent=iap2_enqueue(m,tx,tx_length);
+        if(m->iap2_length<=capacity){
+            result=(int)m->iap2_length;
+            memcpy(rx,m->iap2_input,m->iap2_length);
+            m->iap2_length=0;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&media_lock);
+    return result;
 }
 
 /* Events share stock HTTP message machinery but have their own transport. */
@@ -556,6 +888,7 @@ struct audio_ticket {
     struct media_stream *stream;
     void *context;
     uint64_t generation;
+    int compressed, mainhigh;
 };
 /* Snapshot BEFORE a blocking receive or waiting for a direction gate. Never
  * attribute a delayed old packet/caller to a replacement using the same fd. */
@@ -564,7 +897,11 @@ static struct audio_ticket audio_capture(int fd)
     struct audio_ticket t={0};
     pthread_mutex_lock(&media_lock);
     t.stream=audio_stream(fd,&t.context);
-    if(t.stream)t.generation=t.stream->generation;
+    if(t.stream){
+        t.generation=t.stream->generation;
+        t.compressed=(t.stream->audio_format&(CP_AUDIO_AAC|CP_AUDIO_OPUS))!=0;
+        t.mainhigh=t.stream->wire_type==102;
+    }
     pthread_mutex_unlock(&media_lock);
     return t;
 }
@@ -578,15 +915,65 @@ static int audio_begin(const struct audio_ticket *t,pthread_mutex_t *direction)
     if(!valid)pthread_mutex_unlock(direction);
     return valid;
 }
+static uint32_t rtp_u32(const uint8_t *p)
+{
+    return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
+}
+static void audio_rtp_repair(struct media_stream *s,void *jitter,const uint8_t *packet)
+{
+    uint16_t seq=(uint16_t)((packet[2]<<8)|packet[3]);
+    uint32_t stamp=rtp_u32(packet+4),ssrc=rtp_u32(packet+8);
+    unsigned advance=(uint16_t)(seq-s->rx_sequence);
+    uint32_t elapsed=stamp-s->rx_timestamp;
+    ++s->rx_packets;
+    if(!s->rx_started || ssrc!=s->rx_ssrc ||
+       ((packet[1]&0x80u) && advance!=1 && elapsed!=advance*s->rx_frames)){
+        s->rx_started=1;s->rx_sequence=seq;s->rx_timestamp=stamp;s->rx_ssrc=ssrc;
+    }else if(advance && advance<0x8000u){
+        if(advance==1 && elapsed!=s->rx_frames) ++s->rx_clock_jumps;
+        if(advance>1){
+            s->rx_missing+=advance-1;
+            /* Do not request across a seek, sender reset, or a gap beyond
+             * the useful playout window. RTP sequence itself is not AAD. */
+            if(advance<=9 && elapsed==advance*s->rx_frames)
+                (void)cp_mainhigh_rtcp_request_retransmit(s->rtcp,
+                    (uint16_t)(s->rx_sequence+1),(uint16_t)(advance-1));
+        }
+        s->rx_sequence=seq;s->rx_timestamp=stamp;
+    }else ++s->rx_reordered;
+
+    uint8_t repair[12+CP_AUDIO_AU_MAX+24];
+    for(unsigned i=0;i<8;++i){
+        size_t n=cp_mainhigh_rtcp_take_retransmit(s->rtcp,repair,sizeof(repair));
+        if(!n) break;
+        if(n<=36 || rtp_u32(repair+8)!=s->rx_ssrc)continue;
+        uint32_t rt=rtp_u32(repair+4);
+        uint16_t rseq=(uint16_t)((repair[2]<<8)|repair[3]);
+        unsigned age=(uint16_t)(s->rx_sequence-rseq);
+        if(!age || age>16 || s->rx_timestamp-rt!=age*s->rx_frames) continue;
+        if(cp_pair_open(s->read_key,repair+n-8,repair+4,8,repair+12,n-36,
+                        repair+n-24,repair+12)) continue;
+        if(!cp_wireless_audio_receive(jitter,rt,repair+12,n-36))++s->rx_repairs;
+    }
+}
 HOOK_EXPORT int SocketRecvFrom(int fd,void *buffer,size_t capacity,size_t *length,void *from,
                                size_t from_max,size_t *from_len,uint64_t *ticks,uint32_t *ifindex,char *ifname)
 {
     typedef int (*fn)(int,void *,size_t,size_t *,void *,size_t,size_t *,uint64_t *,uint32_t *,char *);
     fn real=(fn)dlsym(RTLD_NEXT,"SocketRecvFrom");
-    int err;uint8_t *packet=buffer;
+    int err;
+    uint8_t datagram[12+CP_AUDIO_AU_MAX+24+1];
     if(!real)return kUnsupportedErr;
     struct audio_ticket ticket=audio_capture(fd);
-    err=real(fd,buffer,capacity,length,from,from_max,from_len,ticks,ifindex,ifname);
+    /* Stock's PCM node can be smaller than an encrypted compressed AU. */
+    int use_datagram=ticket.compressed && capacity<sizeof(datagram);
+    uint8_t *packet=use_datagram?datagram:buffer;
+    size_t packet_capacity=use_datagram?sizeof(datagram):capacity;
+    struct sockaddr_storage source;
+    size_t source_length=0;
+    err=real(fd,packet,packet_capacity,length,ticket.mainhigh?&source:from,
+             ticket.mainhigh?sizeof(source):from_max,ticket.mainhigh?&source_length:from_len,
+             ticks,ifindex,ifname);
     if(err){
         /* Stock TimingThread ignores recv errors and spins at priority19 on
          * ICMP readiness. Keep this fd until native teardown has joined the
@@ -601,6 +988,10 @@ HOOK_EXPORT int SocketRecvFrom(int fd,void *buffer,size_t capacity,size_t *lengt
         if(owned){int saved_errno=errno;usleep(100000);errno=saved_errno;}
         return err;
     }
+    if(ticket.mainhigh){
+        if(from && source_length && source_length<=from_max)memcpy(from,&source,source_length);
+        if(from_len)*from_len=source_length;
+    }
     if(ticket.stream){
         if(!audio_begin(&ticket,&media_rx_lock)){
             if(length)*length=0;
@@ -609,19 +1000,48 @@ HOOK_EXPORT int SocketRecvFrom(int fd,void *buffer,size_t capacity,size_t *lengt
         void *ctx=ticket.context;
         struct media_stream *s=ticket.stream;
         size_t n=length?*length:0;
+        if(s->relay){
+            struct sockaddr_in loopback;
+            if(source_length==sizeof(loopback))memcpy(&loopback,&source,sizeof(loopback));
+            if(source_length!=sizeof(loopback) || loopback.sin_family!=AF_INET ||
+               loopback.sin_addr.s_addr!=htonl(INADDR_LOOPBACK) ||
+               ntohs(loopback.sin_port)!=cp_mainhigh_relay_sender(s->relay) ||
+               n>capacity || n>packet_capacity || !cp_mainhigh_relay_packet(s->relay,packet,n)){
+                if(length)*length=0;
+                err=kParamErr;
+            }else if(use_datagram)memcpy(buffer,packet,n);
+            pthread_mutex_unlock(&media_rx_lock);
+            return err;
+        }
         unsigned frame_bytes=cp210_get(ctx,1600);
-        int compressed=(s->audio_format&(CP_AUDIO_AAC|CP_AUDIO_OPUS))!=0;
-        if(n<=36 || n>capacity || packet[0]!=0x80 || !frame_bytes ||
-            (!compressed && (n-36)%frame_bytes))err=kParamErr;
+        int compressed=ticket.compressed;
+        if(n<=36 || n>packet_capacity || packet[0]!=0x80 || !frame_bytes ||
+            (!compressed && (n-36)%frame_bytes) || (compressed && n-36>CP_AUDIO_AU_MAX)){
+            ++s->rx_header_errors;err=kParamErr;
+        }
         else {
             /* Modern iOS (OS build >13A1): timestamp+SSRC are the AAD. */
             err=cp_pair_open(s->read_key,packet+n-8,packet+4,8,packet+12,n-36,packet+n-24,packet+12);
+            if(err) ++s->rx_auth_errors;
             if(!err && compressed) {
-                uint32_t stamp=((uint32_t)packet[4]<<24)|((uint32_t)packet[5]<<16)|
-                               ((uint32_t)packet[6]<<8)|packet[7];
-                err=cp_wireless_audio_receive((uint8_t *)ctx+32,stamp,packet+12,n-36);
+                void *jitter=(uint8_t *)ctx+32;
+                if(s->rtcp && s->rx_frames) {
+                    audio_rtp_repair(s,jitter,packet);
+                    if(!(s->rx_packets%256)) audio_rtp_summary(s);
+                }
+                err=cp_wireless_audio_receive(jitter,rtp_u32(packet+4),packet+12,n-36);
+                if(err) ++s->rx_queue_errors;
             }
-            if(!err)*length=n-24;
+            if(!err){
+                if(n-24>capacity) {
+                    /* Audio has already reached the AU queue; stock must
+                     * return this node without reading beyond its buffer. */
+                    err=kSizeErr;
+                } else {
+                    if(use_datagram)memcpy(buffer,packet,n-24);
+                    *length=n-24;
+                }
+            }
         }
         if(err && length)*length=0;
         pthread_mutex_unlock(&media_rx_lock);
@@ -641,7 +1061,7 @@ static int send_compressed(void *context,const uint8_t *au,size_t length,uint32_
     struct audio_send *c=context;
     struct media_stream *s=c->stream;
     uint8_t packet[1452],nonce[8];
-    if(!length || length>CP_AUDIO_AU_MAX || s->send_nonce==UINT64_MAX) { errno=EOVERFLOW;return -1; }
+    if(!length || length>sizeof(packet)-36 || s->send_nonce==UINT64_MAX) { errno=EOVERFLOW;return -1; }
     memcpy(packet,c->header,12);
     packet[2]=(uint8_t)(s->send_sequence>>8);packet[3]=(uint8_t)s->send_sequence++;
     packet[4]=(uint8_t)(timestamp>>24);packet[5]=(uint8_t)(timestamp>>16);

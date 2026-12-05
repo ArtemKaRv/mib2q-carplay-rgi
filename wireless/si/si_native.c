@@ -5,6 +5,7 @@
 #include "si_runtime_guard.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -14,6 +15,48 @@
 #define DP_OFF 264u
 #define INFO_SIZE 200u
 #define RECORD_SIZE 208u
+
+#ifdef SI_TARGET_P5092
+#define SI_VA_PUBLISH       0x183668u
+#define SI_VA_STRING_SET    0x115274u
+#define SI_VA_STRING_DTOR   0x1153b8u
+#define SI_VA_TMP_CTOR      0x169840u
+#define SI_VA_ADD_RECORD    0x16ec80u
+#define SI_VA_REMOVE_PHONE  0x169974u
+#define SI_VA_CONNECT       0x165380u
+#define SI_VA_GET_STATE     0x165188u
+#define SI_VA_ASI_CTOR_0    0x12ef78u
+#define SI_VA_ASI_CTOR_1    0x12ef08u
+#define SI_VA_ASI_CTOR_2    0x12ee94u
+#define SI_VA_ASI_CTOR_3    0x12ee24u
+#define SI_VA_ASI_CTOR_4    0x12edbcu
+#define SI_VA_ASI_ENUM_CONV 0x170cb4u
+#define SI_VA_HANDLER_EVENT 0x12dc18u
+#define SI_VA_HANDLER_KICK  0x17f2a8u
+#define SI_VA_CONNECT_CHK1  0x16924cu
+#define SI_VA_CONNECT_CHK2  0x169488u
+#define SI_VA_CONNECT_CHK3  0x168f7cu
+#else
+#define SI_VA_PUBLISH       0x183678u
+#define SI_VA_STRING_SET    0x115274u
+#define SI_VA_STRING_DTOR   0x1153b8u
+#define SI_VA_TMP_CTOR      0x169850u
+#define SI_VA_ADD_RECORD    0x16ec90u
+#define SI_VA_REMOVE_PHONE  0x169984u
+#define SI_VA_CONNECT       0x165390u
+#define SI_VA_GET_STATE     0x165198u
+#define SI_VA_ASI_CTOR_0    0x1274b0u
+#define SI_VA_ASI_CTOR_1    0x127440u
+#define SI_VA_ASI_CTOR_2    0x1273ccu
+#define SI_VA_ASI_CTOR_3    0x12735cu
+#define SI_VA_ASI_CTOR_4    0x1272f4u
+#define SI_VA_ASI_ENUM_CONV 0x170cc4u
+#define SI_VA_HANDLER_EVENT 0x12584cu
+#define SI_VA_HANDLER_KICK  0x17f2b8u
+#define SI_VA_CONNECT_CHK1  0x16925cu
+#define SI_VA_CONNECT_CHK2  0x169498u
+#define SI_VA_CONNECT_CHK3  0x168f8cu
+#endif
 static uint32_t get(const void *p, unsigned off) { return *(const uint32_t *)((const char *)p+off); }
 static void put(void *p, unsigned off, uint32_t v) { *(uint32_t *)((char *)p+off)=v; }
 static void *ptr(uint32_t v) { return (void *)(uintptr_t)v; }
@@ -29,7 +72,7 @@ static void *find(void *dp, uint32_t id) {
 }
 static void publish(void *ctx) {
     struct si_native_context *c=ctx;
-    ((void (*)(void *,void *,int))(uintptr_t)0x183678)(ptr(c->impl),ptr(c->controller+DP_OFF+232),1);
+    ((void (*)(void *,void *,int))(uintptr_t)SI_VA_PUBLISH)(ptr(c->impl),ptr(c->controller+DP_OFF+232),1);
 }
 static int snapshot(void *ctx, struct si_native_status *s) {
     void *dp=data(ctx);
@@ -39,13 +82,14 @@ static int snapshot(void *ctx, struct si_native_status *s) {
 static void string_set(void *s, const char *v) {
     /* libutil setString @0x402a8: encoding 3 preserves validated UTF-8;
      * encoding 2 expands each input byte as a separate codepoint. */
-    ((void (*)(void *,const char *,int,unsigned,int))(uintptr_t)0x115274)(s,v,3,0,0);
+    ((void (*)(void *,const char *,int,unsigned,int))(uintptr_t)SI_VA_STRING_SET)(s,v,3,0,0);
 }
 static int receiver_available(void) {
     const char *path=getenv("MHI2Q_DIO_OWNER_LOCK");
     if (!path || !*path) path="/mnt/persist/.mhi2q_dio_owner.lock";
     int fd=open(path,O_RDWR);
     if (fd<0) return errno==ENOENT;
+    { int fl=fcntl(fd,F_GETFD); if (fl>=0) (void)fcntl(fd,F_SETFD,fl|FD_CLOEXEC); }
     struct flock held; memset(&held,0,sizeof(held));
     held.l_type=F_WRLCK; held.l_whence=SEEK_SET;
     int ok=fcntl(fd,F_GETLK,&held)==0; close(fd);
@@ -66,7 +110,7 @@ static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
     }
     union { uint64_t alignment; unsigned char bytes[RECORD_SIZE]; } temporary;
     memset(&temporary,0,sizeof(temporary));
-    ((void (*)(void *))(uintptr_t)0x169850)(temporary.bytes);
+    ((void (*)(void *))(uintptr_t)SI_VA_TMP_CTOR)(temporary.bytes);
     void *info=temporary.bytes+8;
     *(uint16_t *)((char *)info+8)=0x05ac;
     put(info,20,2); put(info,24,2);
@@ -78,10 +122,10 @@ static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
     uint32_t native_id=((uint32_t (*)(void *,void *))(uintptr_t)SI_VA_UPSERT)(dp,info);
     if (native_id && (!*id || native_id==*id)) {
         *id=native_id;
-        ((void (*)(void *,uint32_t,void *))(uintptr_t)0x16ec90)(dp,native_id,info);
+        ((void (*)(void *,uint32_t,void *))(uintptr_t)SI_VA_ADD_RECORD)(dp,native_id,info);
     }
     for (unsigned i=0;i<4;++i)
-        ((void (*)(void *))(uintptr_t)0x1153b8)((char *)info+28+40*i);
+        ((void (*)(void *))(uintptr_t)SI_VA_STRING_DTOR)((char *)info+28+40*i);
     if (!native_id || native_id!=*id || !find(dp,*id)) return SI_UNAVAILABLE;
     publish(ctx); return SI_OK;
 }
@@ -89,7 +133,7 @@ static int remove_phone(void *ctx, uint32_t id) {
     void *dp=data(ctx), *r=find(dp,id);
     if (!r) return SI_OK;
     if (get(r,28)!=2 || ((int32_t)get(dp,1240)!=-1 && get(dp,1256)==id)) return SI_BUSY;
-    ((void (*)(void *,uint32_t))(uintptr_t)0x169984)(dp,id);
+    ((void (*)(void *,uint32_t))(uintptr_t)SI_VA_REMOVE_PHONE)(dp,id);
     publish(ctx); return find(dp,id)?SI_UNAVAILABLE:SI_OK;
 }
 static int activate(void *ctx, uint32_t id, uint32_t app) {
@@ -98,13 +142,13 @@ static int activate(void *ctx, uint32_t id, uint32_t app) {
     if (!find(dp,id)) return SI_NOT_FOUND;
     if ((int32_t)get(dp,1240)!=-1 && get(dp,1256)!=id) return SI_BUSY;
     if (!receiver_available()) return SI_BUSY;
-    ((void (*)(void *,uint32_t,uint32_t))(uintptr_t)0x165390)(ptr(c->controller),id,app);
+    ((void (*)(void *,uint32_t,uint32_t))(uintptr_t)SI_VA_CONNECT)(ptr(c->controller),id,app);
     return get(dp,1256)==id && get(dp,1240)==app ? SI_OK:SI_DENIED;
 }
 static int cancel(void *ctx, uint32_t id) {
     struct si_native_context *c=ctx; void *dp=data(ctx);
     if ((int32_t)get(dp,1240)==-1 || get(dp,1256)!=id) return SI_OK;
-    void *state=((void *(*)(void *))(uintptr_t)0x165198)(ptr(c->controller));
+    void *state=((void *(*)(void *))(uintptr_t)SI_VA_GET_STATE)(ptr(c->controller));
     if (!state) return SI_UNAVAILABLE;
     uint32_t vt=get(state,0), fn=get(ptr(vt),32);
     if (!fn) return SI_UNAVAILABLE;
@@ -122,11 +166,11 @@ static int child_state(void *ctx,uint32_t kind,uint32_t value,uint32_t cookie) {
      * ASI wrapper. Already on its controller thread: do not enqueue another
      * unbound enum after checking the source generation. */
     void *source=ptr(c->controller+3272+8);
-    const uint32_t constructors[]={0x1274b0,0x127440,0x1273cc,0x12735c,0x1272f4};
+    const uint32_t constructors[]={SI_VA_ASI_CTOR_0,SI_VA_ASI_CTOR_1,SI_VA_ASI_CTOR_2,SI_VA_ASI_CTOR_3,SI_VA_ASI_CTOR_4};
     void *event=((void *(*)(void))(uintptr_t)constructors[kind])();
     if(!event)return SI_UNAVAILABLE;
     put(event,8,get(source,8));put(event,16,get(source,16));put(event,20,get(source,20));
-    if(kind==SI_ASI_STATE)put(event,28,((uint32_t (*)(uint32_t))(uintptr_t)0x170cc4)(value));
+    if(kind==SI_ASI_STATE)put(event,28,((uint32_t (*)(uint32_t))(uintptr_t)SI_VA_ASI_ENUM_CONV)(value));
     if(kind==SI_ASI_WATCHDOG){*(uint16_t *)((char *)event+26)=(uint16_t)cookie;put(event,28,value);}
     if(kind==SI_ASI_FLUSH)*((uint8_t *)event+25)=(uint8_t)value;
     /* A zero token is the stock broadcast-to-AO route, not an error. The
@@ -154,7 +198,7 @@ static int wireless_handler(void *handler, uint32_t *id) {
     return si_control_wireless(*id) || (r && get(r,28)==2);
 }
 static void event(void *handler, uint32_t state) {
-    ((void (*)(void *,uint32_t *))(uintptr_t)0x12584c)((char *)handler+248,&state);
+    ((void (*)(void *,uint32_t *))(uintptr_t)SI_VA_HANDLER_EVENT)((char *)handler+248,&state);
 }
 static void reset_jobs(void *h, uint32_t pending) {
     put(h,48,pending); put(h,52,UINT32_MAX);
@@ -170,14 +214,14 @@ int32_t si_native_prepare(void *h, uint32_t retry, uint32_t unused) {
     void *dp=ptr(get(h,40)); put(dp,1272,0);
     reset_jobs(h,retry?3u:1u);
     if (!retry) event(h,16);
-    ((void (*)(void *,int))(uintptr_t)0x17f2b8)(h,1);
+    ((void (*)(void *,int))(uintptr_t)SI_VA_HANDLER_KICK)(h,1);
     return 1;
 }
 int32_t si_native_cleanup(void *h, uint32_t error, uint32_t port_reset) {
     (void)error; (void)port_reset; uint32_t id;
     if (!wireless_handler(h,&id)) return 0;
     reset_jobs(h,2); event(h,18);
-    ((void (*)(void *,int))(uintptr_t)0x17f2b8)(h,1);
+    ((void (*)(void *,int))(uintptr_t)SI_VA_HANDLER_KICK)(h,1);
     return 1;
 }
 int32_t si_native_connect(void *controller, uint32_t device, uint32_t app) {
@@ -188,9 +232,9 @@ int32_t si_native_connect(void *controller, uint32_t device, uint32_t app) {
      * auto-connect requests without creating a stock FSM context. */
     if (r && get(r,28)==2) return app!=0 || !si_control_prepare(device);
     if (!r || get(r,28)!=1 || app>3 ||
-        !((int (*)(void *,uint32_t,uint32_t))(uintptr_t)0x16925c)(dp,app,device) ||
-        !((int (*)(void *,uint32_t))(uintptr_t)0x169498)(dp,app) ||
-        !((int (*)(void *,uint32_t,uint32_t))(uintptr_t)0x168f8c)(dp,device,app)) return 0;
+        !((int (*)(void *,uint32_t,uint32_t))(uintptr_t)SI_VA_CONNECT_CHK1)(dp,app,device) ||
+        !((int (*)(void *,uint32_t))(uintptr_t)SI_VA_CONNECT_CHK2)(dp,app) ||
+        !((int (*)(void *,uint32_t,uint32_t))(uintptr_t)SI_VA_CONNECT_CHK3)(dp,device,app)) return 0;
     return si_control_before_connect(&ctx,device,app);
 }
 int32_t si_native_carplay_device(void *dp, uint32_t app, uint32_t device) {
@@ -203,4 +247,39 @@ int32_t si_native_carplay_device(void *dp, uint32_t app, uint32_t device) {
     if (!controller || dp!=ptr(controller+DP_OFF) || app!=0) return 0;
     void *r=find(dp,device);
     return r && get(r,28)==2 && si_control_prepare(device);
+}
+
+void si_native_check_usb_preempt(struct si_native_context *ctx) {
+    static uint32_t seen_usb[16];
+    static unsigned seen_count;
+    void *dp = data(ctx);
+    uint32_t n = get(dp, 440), array = get(dp, 448);
+    if (n > 100 || (n && !array)) return;
+    uint32_t current_usb[16];
+    unsigned current_count = 0;
+    uint32_t newly_inserted = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        void *r = ptr(get(ptr(array), i * 4));
+        if (!r || get(r, 28) != 1 || !(get(r, 32) & 2u)) continue;
+        uint32_t id = get(r, 0);
+        if (!id) continue;
+        if (current_count < 16) current_usb[current_count++] = id;
+        int was_seen = 0;
+        for (unsigned j = 0; j < seen_count; ++j)
+            if (seen_usb[j] == id) { was_seen = 1; break; }
+        if (!was_seen && !newly_inserted) newly_inserted = id;
+    }
+    memcpy(seen_usb, current_usb, current_count * sizeof(uint32_t));
+    seen_count = current_count;
+    if (!newly_inserted) return;
+    if ((int32_t)get(dp, 1240) != 0) return;
+    uint32_t active_id = get(dp, 1256);
+    if (!active_id || active_id == newly_inserted || !si_control_wireless(active_id)) return;
+    if (!((int (*)(void *,uint32_t,uint32_t))(uintptr_t)SI_VA_CONNECT_CHK1)(dp, 0, newly_inserted) ||
+        !((int (*)(void *,uint32_t))(uintptr_t)SI_VA_CONNECT_CHK2)(dp, 0) ||
+        !((int (*)(void *,uint32_t,uint32_t))(uintptr_t)SI_VA_CONNECT_CHK3)(dp, newly_inserted, 0))
+        return;
+    fprintf(stderr, "[si-adapter] auto-preempt wireless=%u for newly plugged USB=%u\n",
+            active_id, newly_inserted);
+    (void)si_control_before_connect(ctx, newly_inserted, 0);
 }

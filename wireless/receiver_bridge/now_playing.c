@@ -10,18 +10,34 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static uint32_t registration[6];
 static int ready;
 static struct np_update retained;
+static uintptr_t np_track_va;
+static uintptr_t np_playback_va;
+static uintptr_t np_elapsed_va;
+
 int mhi2q_now_playing_capture(void *manager) {
-    static const uint32_t track_code[]={0xe92d4070,0xe1a05001,0xe1a06000,0xebfffe8f};
-    static const uint32_t playback_code[]={0xe92d4070,0xe1a05001,0xe1a06000,0xebfffe88};
-    static const uint32_t elapsed_code[]={0xe92d4070,0xe1a04000,0xe1a05001,0xebfffe78};
-    if(memcmp((const void *)0x129c00,track_code,sizeof(track_code)) ||
-       memcmp((const void *)0x129bac,playback_code,sizeof(playback_code)) ||
-       memcmp((const void *)0x129b7c,elapsed_code,sizeof(elapsed_code)))return 0;
+    static const uint32_t track_code_us[]={0xe92d4070,0xe1a05001,0xe1a06000,0xebfffe8f};
+    static const uint32_t playback_code_us[]={0xe92d4070,0xe1a05001,0xe1a06000,0xebfffe88};
+    static const uint32_t elapsed_code_us[]={0xe92d4070,0xe1a04000,0xe1a05001,0xebfffe78};
+    static const uint32_t track_code_p5092[]={0xe92d4070,0xe1a05001,0xe1a06000,0xeb000240};
+    static const uint32_t playback_code_p5092[]={0xe92d4070,0xe1a05001,0xe1a06000,0xeb000239};
+    static const uint32_t elapsed_code_p5092[]={0xe92d4070,0xe1a04000,0xe1a05001,0xeb000229};
+    uintptr_t track_va = 0, playback_va = 0, elapsed_va = 0, lookup_va = 0;
+    if(!memcmp((const void *)0x129c00,track_code_us,sizeof(track_code_us)) &&
+       !memcmp((const void *)0x129bac,playback_code_us,sizeof(playback_code_us)) &&
+       !memcmp((const void *)0x129b7c,elapsed_code_us,sizeof(elapsed_code_us))) {
+        track_va = 0x129c00; playback_va = 0x129bac; elapsed_va = 0x129b7c; lookup_va = 0x12a254;
+    } else if(!memcmp((const void *)0x1260f4,track_code_p5092,sizeof(track_code_p5092)) &&
+              !memcmp((const void *)0x1260a0,playback_code_p5092,sizeof(playback_code_p5092)) &&
+              !memcmp((const void *)0x126070,elapsed_code_p5092,sizeof(elapsed_code_p5092))) {
+        track_va = 0x1260f4; playback_va = 0x1260a0; elapsed_va = 0x126070; lookup_va = 0x127198;
+    } else {
+        return 0;
+    }
     /* Manager ctor 0x15a064 registers CIAP2ClientEventListener(manager+8)
      * through 0x12a334. Its token lives at listener+8 (manager+16).
      * manager+232 instead contains a JOB listener token: it belongs to a
      * different map and must never be used to route client EVENTS.
-     * Resolve the token under the native listener-map mutex (0x12a254) and
+     * Resolve the token under the native listener-map mutex (0x12a254 / 0x127198) and
      * require this exact manager's listener base before publishing a snapshot.
      * No registration is manufactured and no native object is modified. */
     uint32_t copy[6]={0};
@@ -33,11 +49,15 @@ int mhi2q_now_playing_capture(void *manager) {
     unsigned target=copy[5]?(copy[5]&255):copy[2];
     if(target!=1)return 0;
     copy[2]=target;
-    void *listener=((void *(*)(uint32_t,uint16_t))(uintptr_t)0x12a254)(copy[4],(uint16_t)copy[5]);
+    void *listener=((void *(*)(uint32_t,uint16_t))lookup_va)(copy[4],(uint16_t)copy[5]);
     if(listener!=(char *)manager+8)return 0;
     pthread_mutex_lock(&lock);
     int published=!ready;
-    if(published){memcpy(registration,copy,sizeof(copy));ready=1;}
+    if(published){
+        memcpy(registration,copy,sizeof(copy));
+        np_track_va=track_va; np_playback_va=playback_va; np_elapsed_va=elapsed_va;
+        ready=1;
+    }
     pthread_mutex_unlock(&lock);
     if(published)fputs("[dio-si] native Now Playing listener captured\n",stderr);
     return 1;
@@ -76,7 +96,7 @@ int mhi2q_now_playing_submit(const uint8_t *frame,size_t length) {
         if(update.mask&(1u<<NP_DURATION)) {
             info.bytes[44]=1;memcpy(info.bytes+48,&update.number[NP_DURATION],4);
         }
-        result=((int (*)(void *,const void *))(uintptr_t)0x129c00)(registration,info.bytes)!=0;
+        result=((int (*)(void *,const void *))np_track_va)(registration,info.bytes)!=0;
         for(unsigned i=0;i<5;++i)destroy(info.bytes+offsets[i]);
     }
     if(result && (update.mask&playback_mask)) {
@@ -86,11 +106,11 @@ int mhi2q_now_playing_submit(const uint8_t *frame,size_t length) {
         memcpy(info.bytes+4,&next.number[NP_SHUFFLE],4);
         memcpy(info.bytes+8,&next.number[NP_REPEAT],4);
         ctor(info.bytes+12);set_string(info.bytes+12,next.text[NP_APP],3,0,0);
-        result=((int (*)(void *,const void *))(uintptr_t)0x129bac)(registration,info.bytes)!=0;
+        result=((int (*)(void *,const void *))np_playback_va)(registration,info.bytes)!=0;
         destroy(info.bytes+12);
     }
     if(result && (update.mask&(1u<<NP_ELAPSED)))
-        result=((int (*)(void *,unsigned))(uintptr_t)0x129b7c)(registration,update.number[NP_ELAPSED])!=0;
+        result=((int (*)(void *,unsigned))np_elapsed_va)(registration,update.number[NP_ELAPSED])!=0;
     if(result)retained=next;
     pthread_mutex_unlock(&lock);
     if(result)fputs("[dio-si] Now Playing queued through native listener\n",stderr);

@@ -5,7 +5,7 @@
 
 #define CP_AUDIO_AAC ((UINT64_C(1)<<22) | (UINT64_C(1)<<23))
 #define CP_AUDIO_OPUS ((UINT64_C(1)<<28) | (UINT64_C(1)<<29) | (UINT64_C(1)<<30))
-#define CP_AUDIO_AU_MAX 1416u
+#define CP_AUDIO_AU_MAX 2048u
 #define CP_AUDIO_SAMPLES_MAX 2048u
 
 /* This is PCM geometry, deliberately separate from Apple's ASBD ABI. */

@@ -87,6 +87,30 @@ fn passive_handshake_reaches_normal() {
 }
 
 #[test]
+fn artwork_uses_the_peer_file_session_id() {
+    let mut engine = LinkEngine::new(LinkConfig::default());
+    engine.start(false, 0);
+    engine.feed(&IAP2_MARKER, 0);
+    let mut peer = device_lsp();
+    let id = 23;
+    peer.sessions.push(LspSession { id, kind: 1, version: 2 });
+    engine.feed(&frame(0x80, 0x2A, 0, 0, Some(&peer.pack())), 0);
+    engine.feed(&frame(0x40, 0, 99, 0, None), 0);
+    engine.take_output();
+    while engine.poll_event().is_some() {}
+    assert_eq!(engine.file_transfer_session(), Some(id));
+    engine.feed(&frame(0x40, 0x2B, 99, 12, Some(&[1, 4])), 1);
+    assert_eq!(engine.poll_event(), None);
+    engine.feed(&frame(0x40, 0x2C, 99, id, Some(&[2, 4])), 2);
+    assert_eq!(engine.poll_event(), Some(Event::FileTransfer(vec![2, 4])));
+    engine.take_output(); // The link may have acknowledged the two packets.
+    engine.send(engine.file_transfer_session().unwrap(), vec![2, 1], 2);
+    let output = engine.take_output();
+    let header = LinkPacketHeader::parse(output[..9].try_into().unwrap()).unwrap();
+    assert_eq!(header.session_id, id);
+}
+
+#[test]
 fn wrong_marker_dies() {
     let mut e = LinkEngine::new(LinkConfig::default());
     e.start(false, 0);

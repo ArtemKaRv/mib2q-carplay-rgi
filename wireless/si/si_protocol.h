@@ -40,8 +40,17 @@
 #define SI_JOB_OP_CONTROL  0x1001u
 #define SI_JOB_OP_TICK     0x1002u
 
-/* Absolute SI addresses pinned by the manifest (MHI2Q re-arm SI 606236a8...).
- * The adapter resolves them as fixed VAs (ET_EXEC, base 0x100000). */
+/* Absolute SI addresses pinned by the manifest (ET_EXEC, base 0x100000). */
+#ifdef SI_TARGET_P5092
+/* EU P5092 / MU1329 re-arm SI 4115c34a... */
+#define SI_VA_JOB_ALLOC    0x0012CA88u  /* FakeConnectJob_allocCtor -> 0x28B job */
+#define SI_VA_JOB_ENQUEUE  0x0013F4E4u  /* Mediator_enqueueJob(job, oob)         */
+#define SI_VA_JOB_VTABLE   0x001BF530u  /* FakeConnectJob vtable address point   */
+#define SI_VA_JOB_DELETE   0x0012C700u  /* Native deleting destructor            */
+#define SI_VA_CTRL_AO_ID   0x00000001u  /* CarPlay AO id = app index 0 + 1       */
+#define SI_VA_UPSERT       0x0016EEE4u  /* DataProxy::addUniqueID(proxy, entry)  */
+#else
+/* US P5087 / MU1316 re-arm SI 606236a8... */
 #define SI_VA_JOB_ALLOC    0x001293D8u  /* FakeConnectJob_allocCtor -> 0x28B job */
 #define SI_VA_JOB_ENQUEUE  0x0013F4F4u  /* Mediator_enqueueJob(job, oob)         */
 #define SI_VA_JOB_VTABLE   0x001BF248u  /* FakeConnectJob vtable address point */
@@ -52,6 +61,7 @@
                                            * дедуп по uniqueID + аллокация
                                            * deviceID (лимит/вычистка) + вставка;
                                            * entry+0 результата = deviceID        */
+#endif
 
 /* Default cave root VA from build_candidate.py (manifest may override it via
  * MHI2Q_SI_HOOK_ROOT). */

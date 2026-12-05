@@ -397,7 +397,7 @@ static int32_t cb_job(const void *job) {
         if (si_guard_ready(read_memory,&g_memfd,&ready)) {
             struct si_native_context ctx={ready.controller,ready.impl};
             if (opcode==SI_JOB_OP_CONTROL) si_control_execute(device_id,&ctx);
-            else si_control_tick(&ctx);
+            else { si_control_tick(&ctx); si_native_check_usb_preempt(&ctx); }
         } else if (opcode==SI_JOB_OP_CONTROL) si_control_reject(device_id);
         if (opcode==SI_JOB_OP_TICK) __sync_lock_test_and_set(&g_tick_pending,0);
         return 1;
@@ -668,6 +668,13 @@ static void handle_client(int fd) {
 static void status_socket_loop(void) {
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0) return;
+    {
+        int fl = fcntl(listener, F_GETFD);
+        if (fl < 0 || fcntl(listener, F_SETFD, fl | FD_CLOEXEC) != 0) {
+            close(listener);
+            return;
+        }
+    }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -700,6 +707,10 @@ static void status_socket_loop(void) {
 #endif
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) continue;
+        {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+        }
         struct timeval timeout = {0, 500000};
         if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0)

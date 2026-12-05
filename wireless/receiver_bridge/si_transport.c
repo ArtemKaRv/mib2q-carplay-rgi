@@ -31,7 +31,8 @@ static int bound(void) {
     return b.enabled && b.valid && b.parent==(uint32_t)getppid();
 }
 static void state(void *self,unsigned value) {
-    ((void (*)(void *,unsigned))(uintptr_t)0x164934)(self,value);
+    extern intptr_t mhi2q_dio_text_delta(void);
+    ((void (*)(void *,unsigned))((intptr_t)0x164934 + mhi2q_dio_text_delta()))(self,value);
 }
 static int setup_complete(void *self) {
     /* Bootstrap already owns a ready mDNS responder. Report transport setup,
@@ -73,10 +74,11 @@ static int setup(void *self) {
     return setup_complete(self);
 }
 static void notify(void *self,unsigned event) {
+    extern intptr_t mhi2q_dio_text_delta(void);
 #ifdef MHI2Q_BRIDGE_SI_TRANSPORT
     if(bound())(void)mhi2q_now_playing_capture(manager);
 #endif
-    ((void (*)(void *,unsigned))(uintptr_t)0x1650dc)(self,event);
+    ((void (*)(void *,unsigned))((intptr_t)0x1650dc + mhi2q_dio_text_delta()))(self,event);
 }
 static void notify_base44(void *base,unsigned event) {
     notify((char *)base-44,event);
@@ -100,13 +102,19 @@ int mhi2q_si_transport_install(void *native_manager) {
         table[0]==(uint32_t)(uintptr_t)init && table[1]==(uint32_t)(uintptr_t)setup &&
         table[14]==(uint32_t)(uintptr_t)notify &&
         *NOTIFY_SLOT==(uint32_t)(uintptr_t)notify_base44 ? 1:-1;
+    extern intptr_t mhi2q_dio_text_delta(void);
+    intptr_t d = mhi2q_dio_text_delta();
+    /* PLT stub 0x113178 (SharedPtr<SDeviceInfo>::operator=), SERVICE_TABLE
+     * 0x1a4e18 and NOTIFY_SLOT 0x1a4e80 are verified for US P5087 (d == 0)
+     * and EU P5092 (d == -0x10); fail closed on other deltas. */
+    if (d != 0 && d != -0x10) return -1;
     const uint32_t expected[]={0x165348,0x16652c,0x1652a0,0x1655a4,
         0x164ac0,0x164ea8,0x164f54,0x166b60,0x166d20,0x167174,
         0x164738,0x164d54,0x16471c,0x16615c,0x1650dc};
     for(unsigned i=0;i<sizeof(expected)/sizeof(expected[0]);++i)
-        if(table[i]!=expected[i]) return -1;
+        if(table[i]!=(uint32_t)((intptr_t)expected[i]+d)) return -1;
     volatile uint32_t *notify_slot=NOTIFY_SLOT;
-    if(*notify_slot!=0x1650d4) return -1;
+    if(*notify_slot!=(uint32_t)((intptr_t)0x1650d4+d)) return -1;
     manager=native_manager;
     table[0]=(uint32_t)(uintptr_t)init;
     table[1]=(uint32_t)(uintptr_t)setup;

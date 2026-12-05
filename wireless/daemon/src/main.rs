@@ -66,38 +66,68 @@ fn main() -> std::io::Result<()> {
     let receiver_control = LoopbackReceiverControl::new(config.airplay_port)?;
     #[cfg(all(target_os = "nto", not(feature = "native-api-lab")))]
     let mfi_bus = QnxBus::from_env().map_err(std::io::Error::other)?;
+    #[cfg(all(target_os = "nto", not(feature = "native-api-lab")))]
+    let receiver = {
+        let tunnel = (std::env::var("MHI2Q_CP_WIFI_IAP2").as_deref() == Ok("1")).then(|| {
+            let bus = mfi_bus.clone();
+            mhi2q_wireless_daemon::wifi_iap2::WifiIap2::new(config.clone(),
+                move || Box::new(MfiChip::new(bus.clone())))
+        });
+        ReceiverWorker::with_wifi_iap2(receiver_control, tunnel)
+    };
+    #[cfg(any(not(target_os = "nto"), feature = "native-api-lab"))]
     let receiver = ReceiverWorker::new(receiver_control);
     // Reserve the transport before advertising wireless CarPlay. If another
     // daemon owns the port, startup fails without leaving a fresh Wi-Fi IE.
     let listener = TcpListener::bind("127.0.0.1:57342")?;
     eprintln!("[bridge] listening on 127.0.0.1:57342");
+    #[cfg(target_os = "nto")]
+    let si_owns_receiver = std::env::var_os("MHI2Q_CP_SI_CONTROL").is_some();
     for accepted in listener.incoming() {
-        let mut stream = accepted?;
-        stream.set_read_timeout(Some(Duration::from_millis(20)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut stream = match accepted {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!("[bridge] accept error (continuing): {error}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if let Err(error) = stream.set_read_timeout(Some(Duration::from_millis(20)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(2))))
+        {
+            eprintln!("[bridge] socket timeout setup error (continuing): {error}");
+            continue;
+        }
         #[cfg(target_os = "nto")]
         let (ie_active, ie_monitor) = {
             let bt_mac = config.bt_mac;
             let device_id = wifi_ie::parse_mac(&config.device_id).map_err(std::io::Error::other)?;
+            let mut ie_installed = true;
             if let Err(error) = wifi_ie::install_on_qnx(bt_mac, device_id) {
+                eprintln!("[wifi-ie] install warn (continuing session): {error}");
                 let _ = wifi_ie::remove_on_qnx(bt_mac, device_id);
-                return Err(std::io::Error::other(error));
+                ie_installed = false;
             }
-            let active = Arc::new(AtomicBool::new(true));
-            let monitor_active = Arc::clone(&active);
-            let monitor = match std::thread::Builder::new()
-                .name("mhi2q-wifi-ie".into())
-                .spawn(move || {
-                    if let Err(error) = wifi_ie::monitor_on_qnx(bt_mac, device_id, &monitor_active)
-                    {
-                        eprintln!("[wifi-ie] monitor stopped: {error}");
+            let active = Arc::new(AtomicBool::new(ie_installed));
+            let monitor = if ie_installed {
+                let monitor_active = Arc::clone(&active);
+                match std::thread::Builder::new()
+                    .name("mhi2q-wifi-ie".into())
+                    .spawn(move || {
+                        if let Err(error) = wifi_ie::monitor_on_qnx(bt_mac, device_id, &monitor_active)
+                        {
+                            eprintln!("[wifi-ie] monitor stopped: {error}");
+                        }
+                    }) {
+                    Ok(monitor) => Some(monitor),
+                    Err(error) => {
+                        eprintln!("[wifi-ie] monitor spawn warn: {error}");
+                        let _ = wifi_ie::remove_on_qnx(bt_mac, device_id);
+                        None
                     }
-                }) {
-                Ok(monitor) => monitor,
-                Err(error) => {
-                    let _ = wifi_ie::remove_on_qnx(bt_mac, device_id);
-                    return Err(error);
                 }
+            } else {
+                None
             };
             (active, monitor)
         };
@@ -127,14 +157,20 @@ fn main() -> std::io::Result<()> {
         #[cfg(target_os = "nto")]
         {
             ie_active.store(false, Ordering::Release);
-            if ie_monitor.join().is_err() {
-                eprintln!("[wifi-ie] monitor panicked");
+            if let Some(monitor) = ie_monitor {
+                if monitor.join().is_err() {
+                    eprintln!("[wifi-ie] monitor panicked");
+                }
             }
-            wifi_ie::remove_on_qnx(
-                config.bt_mac,
-                wifi_ie::parse_mac(&config.device_id).map_err(std::io::Error::other)?,
-            )
-            .map_err(std::io::Error::other)?;
+            // USB preemption can close RFCOMM before the phone needs to find
+            // this AP again. In SI mode the runtime clears our IE at shutdown.
+            if !si_owns_receiver {
+                if let Ok(dev_id) = wifi_ie::parse_mac(&config.device_id) {
+                    if let Err(error) = wifi_ie::remove_on_qnx(config.bt_mac, dev_id) {
+                        eprintln!("[wifi-ie] remove warn (continuing): {error}");
+                    }
+                }
+            }
         }
         if let Err(error) = result {
             eprintln!("[bridge] session ended: {error}");
