@@ -26,13 +26,13 @@ if [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; then
 fi
 
 SRC=${CP_LOG_SRC:-/tmp}                  # override only for a host test
-CARD=${D%/mod}                           # this script sits in <card>/mod/
+CARD=${CP_LOG_CARD:-${D%/mod}}            # menu wrapper supplies the card root
 
 # The card may be mounted read-only: remount the mount point that holds it.
 can_write() { : > "$1/.carplay_write_test" 2>/dev/null && rm -f "$1/.carplay_write_test"; }
 if ! can_write "$CARD"; then
     for m in "$CARD" /fs/sda0 /fs/sdb0 /fs/usb0_0 /net/mmx/fs/sda0 /net/mmx/fs/sdb0 /net/mmx/fs/usb0_0; do
-        [ -d "$m/mod" ] || continue
+        [ -d "$m/mod" ] || [ -d "$m/carplay_wireless" ] || continue
         mount -uw "$m" 2>/dev/null
         can_write "$m" && { CARD=$m; break; }
     done
