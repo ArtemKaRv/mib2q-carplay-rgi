@@ -221,7 +221,7 @@ int main(void) {
     next.fd = next_pair[0]; next.generation = decode_queue_begin(next.fd);
     pthread_mutex_lock(&test_lock);
     while (!reset_entered) pthread_cond_wait(&test_cond, &test_lock);
-    ready = loader_ready = 1; /* neither old video nor old PRISM may leak across generations */
+    ready = loader_ready = 1; /* neither old video nor old blank frame may leak across generations */
     pthread_mutex_unlock(&test_lock);
     expect_silence(control);
     pthread_mutex_lock(&test_lock);
@@ -239,7 +239,7 @@ int main(void) {
     expect_event(control, ALTEVT_VIDEO_OFF);
     close(next_pair[0]); close(next_pair[1]);
     pthread_mutex_lock(&test_lock);
-    loader_ready = 1; /* a late loader completion from an ended stream is ignored */
+    loader_ready = 1; /* a late blank post from an ended stream is ignored */
     pthread_mutex_unlock(&test_lock);
     expect_silence(control);
     shutdown(control, SHUT_RDWR); close(control);

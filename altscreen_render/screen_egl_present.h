@@ -7,40 +7,24 @@
 
 typedef struct screen_egl_present screen_egl_present_t;
 
-/* Create the managed RGBA8888 cluster output immediately, before an RTSP/OMX
- * session exists. The presenter owns a local 30-fps PRISM waiting loader;
- * decoder-native Qualcomm 32m sources are attached later. */
-screen_egl_present_t *screen_egl_present_create_output(int width, int height,
-                                                       volatile int *view_area_mode,
-                                                       volatile int *layout_style);
+/* Create the managed RGBA8888 cluster output before the OMX session.
+ * Decoder-native Qualcomm 32m sources are attached later. */
+screen_egl_present_t *screen_egl_present_create_output(int width, int height);
+
+/* Post one opaque black frame before the cluster switches to this output. */
+int screen_egl_present_post_blank(screen_egl_present_t *p);
 
 /* Allocate decoder-native Qualcomm 32m Screen WINDOW buffers and import them as
  * external EGLImages without replacing the existing RGBA output window. */
 int screen_egl_present_attach_sources(screen_egl_present_t *p,
                                       unsigned int source_count);
 
-/* Loader lifecycle. start is idempotent; stop joins the loader thread and
- * guarantees it no longer draws or posts the output window. */
-int  screen_egl_present_start_loader(screen_egl_present_t *p);
-void screen_egl_present_stop_loader(screen_egl_present_t *p);
-/* Called only by the presentation worker, including static-frame timer ticks. */
-int screen_egl_present_transition_active(screen_egl_present_t *p);
-/* During OMX startup/first-IDR wait, reduce only PRISM draw cadence to 15 Hz.
- * Direct decoded-video presentation never uses this budget. */
-void screen_egl_present_set_stream_pending(screen_egl_present_t *p, int pending);
-/* Remaining milliseconds in the minimum PRISM loader display window (0 when
- * expired or inactive). Used by the presenter queue to hold the newest decoded
- * frame without starving OMX buffers or losing a static initial map frame. */
-long screen_egl_present_loader_hold_remaining_ms(screen_egl_present_t *p);
-
 void *screen_egl_present_source_pointer(screen_egl_present_t *p,
                                         unsigned int index);
 unsigned int screen_egl_present_source_capacity(screen_egl_present_t *p,
                                                  unsigned int index);
 
-/* Stop/join the waiting loader, fly through the Apple for 700 ms, then draw
- * decoded 32m buffers directly through
- * the Adreno external-image sampler into
+/* Draw decoded 32m buffers through the Adreno external-image sampler into
  * the RGBA cluster window.  The call completes GPU reads before returning, so
  * the presentation worker may safely recycle that exact OMX output buffer.
  * Never call from the decoder callback; queue its source index to the worker. */

@@ -463,7 +463,7 @@ static int decode_queue_frame_ex(uint32_t generation, const uint8_t *data, uint3
          * arrives everything still queued before it is dropped (an IDR resets
          * the reference chain) so the picture jumps to the present instead of
          * replaying the backlog.  Until 2026-10-09 this path failed the
-         * generation (socket shutdown, decoder teardown, PRISM loader): every
+         * generation (socket shutdown, decoder teardown, cluster handoff): every
          * stall of a second became a 1.7 s black cluster in the car.  Never
          * filter decoded output age, a final frame, or an idle static scene. */
         backlogged = alt_queue_has_backlog(

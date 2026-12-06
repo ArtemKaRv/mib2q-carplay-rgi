@@ -35,7 +35,6 @@
 #include "screen_egl_present.h"
 #include "pipeline_timing.h"
 #include "../common/alt_timing_stats.h"
-#include "loader/loader_layout.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,7 +126,7 @@ typedef struct {
     unsigned long            outputPostFailed;
     uint64_t                 newestInputMs; /* protected by lock; QNX is 32-bit */
     int                      presentationHealthy;
-    int                      loaderReady; /* posted for this session; guarded by lock */
+    int                      blankReady; /* posted for this session; guarded by lock */
     int                      presentConsecutiveFails;
     int                      presentRecoveryPending;
     int                      presentRecoveryAttempts;
@@ -140,8 +139,6 @@ typedef struct {
     unsigned long long       bitstreamStallSinceMs;
     uint8_t                  config[4096];
     uint32_t                 configLen;
-    volatile int             viewAreaMode; /* control thread -> loader: 0=fullscreen, 1=smallscreen */
-    volatile int             layoutStyle;  /* 0=Sport/driving-profile, 1=Classic */
 } ScreenSink;
 
 static ScreenSink g_ss;
@@ -262,7 +259,7 @@ static int _PresentGpu(ScreenSink *me, OMX_BUFFERHEADERTYPE *b) {
         result = screen_egl_present_frame(me->present, (unsigned int)i,
                                           b->nFilledLen);
         pthread_mutex_lock(&me->lock);
-        me->loaderReady = 0; /* the first video attempt stops the waiting renderer */
+        me->blankReady = 0; /* the first video attempt supersedes startup readiness */
         if (result == 0) {
             me->outputPosted++;
             if (me->timing_enabled) {
@@ -326,32 +323,20 @@ static int _PresentGpu(ScreenSink *me, OMX_BUFFERHEADERTYPE *b) {
 }
 
 /* Stock libairplay uses a screenRenderThread command queue. Keep the callback
- * short here too: even loader handoff / glFinish / swap cannot block EmptyDone
+ * short here too: glFinish and swap cannot block EmptyDone
  * on Qualcomm's component thread. No timer, age cutoff or compressed-frame drop. */
 static void *_PresentThread(void *arg) {
     ScreenSink *me = (ScreenSink *)arg;
-    OMX_U32 held = (OMX_U32)-1; /* only during the bounded Apple flight */
     pthread_mutex_lock(&me->lock);
     for (;;) {
         OMX_U32 slot;
         OMX_BUFFERHEADERTYPE *b;
         int recycle, timing;
-        long holdMs;
         OMX_ERRORTYPE err;
-        while (!me->presentStop && me->presentCount == 0) {
-            if (held != (OMX_U32)-1) {
-                struct timespec tick;
-                _AbsTimeoutMs(&tick,33);
-                /* Even a phone sending a single static picture completes the
-                 * flight. The held OMX slot cannot be refilled underneath GPU. */
-                pthread_cond_timedwait(&me->cond,&me->lock,&tick);
-                break;
-            }
+        while (!me->presentStop && me->presentCount == 0)
             pthread_cond_wait(&me->cond, &me->lock);
-        }
         if (me->presentStop) break;
-        holdMs = me->present ? screen_egl_present_loader_hold_remaining_ms(me->present) : 0;
-        if ((me->mailbox || holdMs > 0 || held != (OMX_U32)-1) && me->presentCount > 1) {
+        if (me->mailbox && me->presentCount > 1) {
             OMX_U32 i, keep = me->presentCount - 1, discard;
             int picture = 0;
             /* Snapshot only: a synchronous refill cannot postpone the selected
@@ -387,50 +372,9 @@ static void *_PresentThread(void *arg) {
             if (me->presentStop)
                 break;
         }
-        if (me->present) {
-            holdMs = screen_egl_present_loader_hold_remaining_ms(me->present);
-            if (holdMs > 0) {
-                struct timespec holdTs;
-                if (holdMs > 50L) holdMs = 50L;
-                _AbsTimeoutMs(&holdTs, holdMs);
-                pthread_cond_timedwait(&me->cond, &me->lock, &holdTs);
-                continue;
-            }
-        }
-        if (me->presentCount) {
-            /* Empty output cannot evict the only usable flight picture. */
-            OMX_U32 head=me->presentQueue[me->presentHead];
-            if (held != (OMX_U32)-1 && !me->outBufs[head]->nFilledLen) {
-                OMX_BUFFERHEADERTYPE *empty=me->outBufs[head];
-                me->presentHead=(me->presentHead+1)%me->nOutBufs;
-                --me->presentCount;
-                me->presentOwned[head]=0;
-                pthread_mutex_unlock(&me->lock);
-                err=OMX_FillThisBuffer(me->decoder,empty);
-                pthread_mutex_lock(&me->lock);
-                if (err != OMX_ErrorNone) { me->omxError=1; me->presentStop=1; break; }
-                if (me->presentStop) break;
-                slot=held; held=(OMX_U32)-1;
-                goto selected_output;
-            }
-            if (held != (OMX_U32)-1) {
-                OMX_BUFFERHEADERTYPE *previous=me->outBufs[held];
-                me->presentOwned[held]=0;
-                held=(OMX_U32)-1;
-                pthread_mutex_unlock(&me->lock);
-                err=OMX_FillThisBuffer(me->decoder,previous);
-                pthread_mutex_lock(&me->lock);
-                if (err != OMX_ErrorNone) { me->omxError=1; me->presentStop=1; break; }
-                if (me->presentStop) break;
-            }
-            slot = me->presentQueue[me->presentHead];
-            me->presentHead = (me->presentHead + 1) % me->nOutBufs;
-            --me->presentCount;
-        } else {
-            slot=held;
-            held=(OMX_U32)-1;
-        }
-selected_output:
+        slot = me->presentQueue[me->presentHead];
+        me->presentHead = (me->presentHead + 1) % me->nOutBufs;
+        --me->presentCount;
         b = me->outBufs[slot];
         if (me->timing_enabled)
             alt_timing_elapsed(&me->present_queue_timing, me->presentQueuedUs[slot],
@@ -442,12 +386,7 @@ selected_output:
         timing = me->timing_enabled;
         /* Clear before FillThisBuffer: a component may callback synchronously.
          * Teardown joins this thread before any OMX state/free operation. */
-        if (recycle && b->nFilledLen && screen_egl_present_transition_active(me->present)) {
-            held=slot;
-            recycle=0;
-        } else {
-            me->presentOwned[slot] = 0;
-        }
+        me->presentOwned[slot] = 0;
         pthread_mutex_unlock(&me->lock);
         if (recycle) {
             uint64_t started = timing ? alt_timing_now_us() : 0;
@@ -469,7 +408,6 @@ selected_output:
     }
     /* Pending buffers never reached GPU. Keep them on the client side for the
      * normal Idle->Loaded FreeBuffer sequence; never feed old-session frames. */
-    if (held != (OMX_U32)-1) me->presentOwned[held]=0;
     me->presentCount = 0;
     me->presentExited = 1;
     pthread_cond_broadcast(&me->cond);
@@ -838,7 +776,7 @@ static int _WaitState(ScreenSink *me, OMX_STATETYPE want, long timeoutMs) {
 
 static void _DestroyPresent(ScreenSink *me) {
     pthread_mutex_lock(&me->lock);
-    me->loaderReady = 0;
+    me->blankReady = 0;
     pthread_mutex_unlock(&me->lock);
     me->winReady = 0;
     if (me->present) {
@@ -849,19 +787,17 @@ static void _DestroyPresent(ScreenSink *me) {
     me->presentWidth = me->presentHeight = 0;
 }
 
-/* Only the serialized decode worker starts/stops the loader. Publish readiness
- * after the synchronous PRISM swap, never merely because the surface exists. */
-static int _StartLoader(ScreenSink *me) {
-    int rc = screen_egl_present_start_loader(me->present);
+/* Signal Java only after a successful swap on plane 99. */
+static int _PostBlank(ScreenSink *me) {
+    int rc = screen_egl_present_post_blank(me->present);
     pthread_mutex_lock(&me->lock);
-    me->loaderReady = rc == 0;
+    me->blankReady = rc == 0;
     pthread_mutex_unlock(&me->lock);
     return rc;
 }
 
 static int _CreateEarlyPresent(ScreenSink *me) {
-    me->present = screen_egl_present_create_output(me->width, me->height,
-                                                   &me->viewAreaMode, &me->layoutStyle);
+    me->present = screen_egl_present_create_output(me->width, me->height);
     if (!me->present) {
         fprintf(stderr,
                 "altscreen_render[qnx]: early RGBA plane-99 setup FAILED\n");
@@ -870,18 +806,17 @@ static int _CreateEarlyPresent(ScreenSink *me) {
     me->presentWidth = me->width;
     me->presentHeight = me->height;
     me->presentOutCount = 0;
-    if (_StartLoader(me) != 0) {
-        _DestroyPresent(me);
-        return -1;
-    }
     return 0;
 }
 
 static int _MakePresent(ScreenSink *me, OMX_U32 count) {
     if (!me->present || me->presentWidth != me->width ||
-        me->presentHeight != me->height) {
-        if (me->present) _DestroyPresent(me);
-        if (_CreateEarlyPresent(me) != 0) return -1;
+        me->presentHeight != me->height ||
+        (me->presentOutCount != 0 && me->presentOutCount != count)) {
+        /* Recreate on an ABI mismatch rather than detaching native buffers
+         * whose pointers may have been handed to OMX. */
+        _DestroyPresent(me);
+        if (_CreateEarlyPresent(me) != 0 || _PostBlank(me) != 0) return -1;
     }
     if (me->presentOutCount == count) {
         me->winReady = 1;
@@ -889,16 +824,6 @@ static int _MakePresent(ScreenSink *me, OMX_U32 count) {
                 "altscreen_render[qnx]: reusing persistent EGL/Screen presenter across reconnect (%u buffers)\n",
                 (unsigned)count);
         return 0;
-    }
-    if (me->presentOutCount != 0) {
-        /* A live source-count change cannot be detached safely from a presenter
-         * whose pointers may have been handed to OMX. Recreate only on this ABI
-         * mismatch; the normal path keeps the early RGBA window. */
-        fprintf(stderr,
-                "altscreen_render[qnx]: source-count changed %u -> %u; rebuilding presenter\n",
-                (unsigned)me->presentOutCount, (unsigned)count);
-        _DestroyPresent(me);
-        if (_CreateEarlyPresent(me) != 0) return -1;
     }
     if (screen_egl_present_attach_sources(me->present,
                                           (unsigned int)count) != 0) {
@@ -1225,14 +1150,10 @@ static int _TeardownOmxJoined(ScreenSink *me) {
 
 static void _Teardown(ScreenSink *me, int destroyPresent) {
     pthread_mutex_lock(&me->lock);
-    me->loaderReady = 0;
+    me->blankReady = 0;
     pthread_mutex_unlock(&me->lock);
-    /* Also stop an early loader if no OMX component was ever created. Keep the
-     * posted RGBA frame: Java may still be switching away from plane 99. */
-    if (!me->decoder && (!destroyPresent || !me->present) && !me->omxInitialized) {
-        if (me->present) screen_egl_present_stop_loader(me->present);
+    if (!me->decoder && (!destroyPresent || !me->present) && !me->omxInitialized)
         return;
-    }
     if (me->coreFatal) {
         /* The core reported Timeout/Hardware/Invalid while starting or
          * decoding: every further OMX call risks the wedged hang and the core
@@ -1243,9 +1164,7 @@ static void _Teardown(ScreenSink *me, int destroyPresent) {
         av_sink_fatal_exit(86, "core_fatal");
     }
     _DrainCallbacksAndPresenter(me);
-    if (me->present) screen_egl_present_stop_loader(me->present);
-    /* Do not redraw PRISM at session end. The last RGBA swap stays intact
-     * until Java restores stock; the next decoder start posts a fresh loader. */
+    /* Keep the last posted frame until Java restores the stock context. */
     if (me->decoder || me->omxInitialized) {
         if (!_TeardownOmxJoined(me)) {
             char reason[ALT_REASON_MAX];
@@ -1291,49 +1210,37 @@ static void _Teardown(ScreenSink *me, int destroyPresent) {
     memset(&me->present_queue_timing, 0, sizeof(me->present_queue_timing));
     memset(&me->recycle_timing, 0, sizeof(me->recycle_timing));
     memset(&me->hook_to_post_timing, 0, sizeof(me->hook_to_post_timing));
-    if (!destroyPresent && me->present) {
+    if (!destroyPresent && me->present)
         screen_egl_present_reset_timing(me->present);
-        screen_egl_present_set_stream_pending(me->present, 0);
-        /* The next session must post PRISM before reporting loader readiness. */
-    }
 }
 
 /* Bring up native 32m OMX output + post-decode EGL external-image conversion. */
 static int _StartDecoder(ScreenSink *me) {
     OMX_U32 i, outCount;
     int waitRc;
-    int wasLoaderReady = 0;
     uint64_t begin = _NowMs(), sourcesReady;
     fprintf(stderr, "altscreen_render[qnx]: decoder start begin at %llu ms\n",
             (unsigned long long)begin);
-    if (me->present) {
-        pthread_mutex_lock(&me->lock);
-        wasLoaderReady = me->loaderReady;
-        pthread_mutex_unlock(&me->lock);
-        if (_StartLoader(me) != 0) goto fail;
-    }
+    if (!me->present && _CreateEarlyPresent(me) != 0) goto fail;
+    if (_PostBlank(me) != 0) goto fail;
     {
         long settleMs = 0;
         const char *es = getenv("ALTSCREEN_OMX_SETTLE_MS");
         if (es && *es) settleMs = atol(es);
 #if defined(__QNX__) && !defined(__APPLE__)
-        else settleMs = wasLoaderReady ? 400L : 2000L;
+        else settleMs = 2000L;
 #endif
         if (settleMs > 0 && settleMs <= 5000L) {
-            /* Wait for Java AltScreenModule to finish LOADER_READY -> bounce -> ctx 81
-             * so stock devp-iso-mmx[isoTX2] (Venc1) fully closes before Vdec2 opens videoCore.
-             * Apply unconditionally (including cold start / full EGL rebuild when present == NULL):
-             * under rear-camera VFE / maneuver_render load, isoTX2 took ~1.1 s to stop;
-             * entering OMX_Init/OMX_GetHandle early collided with Venc1 teardown and triggered
-             * VCD_HWTimeoutHandler which deadlocked both Vdec1 (main screen) and Vdec2. */
+            /* Give Java time to switch to ctx 81 and close the stock isoTX2
+             * encoder before Vdec2 opens videoCore. These operations collided
+             * under rear-camera load and deadlocked both decoders on the unit. */
             struct timespec settleTs = { settleMs / 1000L, (settleMs % 1000L) * 1000000L };
             fprintf(stderr,
-                    "altscreen_render[qnx]: waiting %ld ms for VC ctx81/isoTX2 settle before OMX start (loaderWasReady=%d present=%d)\n",
-                    settleMs, wasLoaderReady, me->present != NULL);
+                    "altscreen_render[qnx]: waiting %ld ms for VC ctx81/isoTX2 settle before OMX start\n",
+                    settleMs);
             nanosleep(&settleTs, NULL);
         }
     }
-    screen_egl_present_set_stream_pending(me->present, 1);
     pthread_mutex_lock(&me->lock);
     me->callbacksClosing = 0;
     pthread_mutex_unlock(&me->lock);
@@ -1346,7 +1253,6 @@ static int _StartDecoder(ScreenSink *me) {
 
     outCount = _ReadOutputDefinition(me);
     if (outCount == 0 || _MakePresent(me, outCount) != 0) goto fail;
-    screen_egl_present_set_stream_pending(me->present, 1);
     sourcesReady = _NowMs();
     fprintf(stderr, "altscreen_render[qnx]: native sources ready after %llu ms\n",
             (unsigned long long)(sourcesReady - begin));
@@ -1724,25 +1630,18 @@ int av_sink_video_ready(void) {
 int av_sink_loader_ready(void) {
     int ready;
     pthread_mutex_lock(&g_ss.lock);
-    ready = !g_ss.callbacksClosing && !g_ss.omxError && g_ss.loaderReady;
+    /* This post precedes OMX startup, including when callbacks are still
+     * closed after a reconnect. Teardown clears the flag before draining. */
+    ready = g_ss.blankReady && !g_ss.omxError;
     pthread_mutex_unlock(&g_ss.lock);
     return ready;
 }
 
 void av_sink_set_layout(int mode, int style, int rawSkin) {
-    const char *layoutName;
-    mode = mode == 1 ? 1 : 0;
-    g_ss.viewAreaMode = mode;
-    if (style == LOADER_STYLE_SPORT || style == LOADER_STYLE_CLASSIC)
-        g_ss.layoutStyle = style;
-    layoutName = !mode ? "fullscreen"
-        : (g_ss.layoutStyle == LOADER_STYLE_CLASSIC
-            ? "classicscreen" : "sportscreen");
-    fprintf(stderr,
-            "altscreen_render[loader]: layout -> view=%s style=%s rawSkin=%d\n",
-            layoutName,
-            g_ss.layoutStyle == LOADER_STYLE_CLASSIC ? "classic" : "sport",
-            rawSkin);
+    /* Retain support for the legacy control packet. */
+    (void)mode;
+    (void)style;
+    (void)rawSkin;
 }
 
 int av_sink_frame_ex(const uint8_t *annexb, uint32_t len, uint64_t received_ms,

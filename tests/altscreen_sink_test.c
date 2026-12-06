@@ -284,7 +284,7 @@ int main(void) {
     assert(av_sink_frame(pframe, sizeof(pframe), 1000) < 0 && submissions == before);
     assert(g_ss.freeInTail - g_ss.freeInHead == 1);
 
-    /* EmptyDone can sit behind the first frame's healthy <750 ms loader join.
+    /* A delayed EmptyDone can still arrive within the input deadline.
      * The old 500 ms input deadline killed this working decoder. */
     input.nAllocLen = sizeof(storage);
     g_ss.freeInHead = g_ss.freeInTail;
@@ -329,6 +329,7 @@ int main(void) {
     g_ss.started = g_ss.running = 0;
     g_ss.decoder = NULL;
     g_ss.inBufs = NULL; g_ss.freeIn = NULL; g_ss.nInBufs = 0;
+    g_ss.omxError = 0;
     for (unsigned i = 0; i < 3; ++i) {
         assert(av_sink_frame(config, sizeof(config), 1000) < 0);
         av_sink_session_end();

@@ -1,12 +1,12 @@
 # PRISM waiting screen and Apple flight
 
-The glass Apple and animated spectral reflections are the production waiting
-screen. The SOFT signature is `@LuKa_dev`, SF Rounded Medium, 122×18 panel pixels.
+This offline preview reproduces the former cluster startup animation.
+The glass Apple and animated spectral reflections were the waiting screen. The SOFT signature is `@LuKa_dev`, SF Rounded Medium, 122×18 panel pixels.
 The loader opens 1.05 seconds into the shader timeline with a visible outline and
 early color. The glass reaches full color 0.80 seconds later. The logo is about
 22% larger in each dimension than the previous version.
 
-On the HU the signature is shown by default. Launch `altscreen_render` with
+In older builds the signature was shown by default. Launch `altscreen_render` with
 `DISABLE_SIGNATURE=1` in its environment to hide it and center the Apple.
 Only the exact value `1` disables the signature. The stock launch scripts
 leave this variable unset. A change takes effect on the next renderer launch.
@@ -77,7 +77,7 @@ to capture the flight and `--video <image.png>` for a chosen sample picture.
 Runtime code, shader source, logo and signature belong to `altscreen_render/loader/`.
 The preview and authoring tools consume that same implementation.
 
-Normal builds consume the generated header. To edit artwork, `make bake` runs
+The preview build consumes the generated header. To edit artwork, `make bake` runs
 material/signature generators and bakes the result; it needs Python, Pillow,
 NumPy, SciPy and the local macOS font. Keep the regenerated header with its source.
 
@@ -99,4 +99,4 @@ the first flight image at the same animation time, including the signature,
 to reject a resolution drop at handoff. Native host tests cover static-picture completion,
 new pictures, empty output, teardown and one cached draw per transition.
 Actual Adreno performance, Screen pacing and reconnect still require HU testing.
-The HU logs flight frame count and full present mean/max microseconds at completion.
+Older head-unit builds logged flight frame count and full present mean/max microseconds at completion.

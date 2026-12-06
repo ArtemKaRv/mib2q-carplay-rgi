@@ -1,8 +1,16 @@
-# Cluster Loader
+# Cluster startup handoff
 
-*The CarPlay cluster waiting animation: PRISM, a glass Apple lit by moving spectral light, drawn by `altscreen_render` until the first decoded picture arrives.*
+On each decoder start, `altscreen_render` posts one opaque black frame to plane 99 and reports the existing `LOADER_READY` (0x83) event for the active decode generation. Java can then select the CarPlay context and release the stock isoTX2 encoder before OMX starts. The QNX decoder gives the stock encoder 2000 ms to close by default (`ALTSCREEN_OMX_SETTLE_MS`). This avoids a video-core collision seen under rear-camera load.
+
+The first decoded picture is drawn and posted directly, and a successful swap produces `VIDEO_ON`. There is no animation or minimum display duration. At disconnect the last picture stays on the surface until Java restores the stock context. A new decoder start clears that picture before announcing new readiness.
+
+`altscreen_present_test.c` exercises the blank post, direct first frame, GPU completion before buffer reuse, swap failure and reconnect. The old PRISM artwork and shaders are used by the [offline preview](../../tools/loader_preview/PRISM.md).
 
 ---
+
+## Historical PRISM design
+
+The sections below describe the former cluster waiting animation and measurements from builds that included it.
 
 ## 🎯 What it is
 
@@ -68,7 +76,7 @@ flowchart TB
 
 ## 🔄 Waiting and flight lifecycle
 
-The waiting shader and short flight shader have separate lifetimes. Current behavior: **[code]**
+The waiting shader and short flight shader have separate lifetimes. Behavior in those builds: **[code]**
 
 - One existing managed RGBA plane 99 at 1440×542; no new plane, process, Java context or shell monitor.
 - A 30 Hz thread draws PRISM only while waiting. The shader has no video sampler, no zoom and no refraction of video.
@@ -81,7 +89,7 @@ The waiting shader and short flight shader have separate lifetimes. Current beha
 
 The video path around it keeps per-picture external-image rebinding, `glFinish` before buffer recycling, the 750 ms stop watchdog, the 1000 ms input deadline (`ALT_INPUT_WAIT_MS`, `pipeline_timing.h:8`), receipt-time diagnostics and no output-age dropping ([AltScreen Frame Rate](ALTSCREEN_FRAME_RATE.md)).
 
-Cold boot on 2026-09-16 still showed about 1.5 s of black: `Screen/EGL open` took **1349 ms** and the first OMX start **755 ms**, and Java had selected ctx 81 before the renderer connected. The readiness check prevents Java from selecting an empty plane. The current presenter also holds the waiting image for at least 1000 ms per incoming stream. The September capture predates that behavior. **[car]**
+Cold boot on 2026-09-16 still showed about 1.5 s of black: `Screen/EGL open` took **1349 ms** and the first OMX start **755 ms**, and Java had selected ctx 81 before the renderer connected. The readiness check prevents Java from selecting an empty plane. The former presenter also held the waiting image for at least 1000 ms per incoming stream. The September capture predates that behavior. **[car]**
 
 Sources: `ALTSCREEN_PRISM_WAITING_2026_09_14`, `ALTSCREEN_VC_NAV_STATUSBAR`
 
@@ -122,7 +130,7 @@ The September 2026 main-screen startup animation was removed. Stock CarPlay stil
 
 Sources: `CARPLAY_STARTUP_LOADER_PLAN`
 
-## ✅ Status
+## Historical tests
 
 Offline checks: `make -C tools/loader_preview check check-bake` and `make -C altscreen_render hostcheck` (syntax-only against stub headers, `altscreen_render/Makefile:60-67`). The Docker ARM build via `scripts/build_renderers.sh` asserts `emutls = 0` (`scripts/build_renderers.sh:95-100`). **[code]**
 

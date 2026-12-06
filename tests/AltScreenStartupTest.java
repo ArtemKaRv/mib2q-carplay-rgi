@@ -126,7 +126,7 @@ public final class AltScreenStartupTest {
             }
             display.expect(72);
             display.expect(81);
-            check(!field("videoAvailable").getBoolean(null), "PRISM required decoded video");
+            check(!field("videoAvailable").getBoolean(null), "startup frame was marked as decoded video");
             display.expectQuiet();
             publishStop(module);
             display.expect(74);
