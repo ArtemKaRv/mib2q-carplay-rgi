@@ -29,5 +29,11 @@ for sh in $shells; do
     rm -rf "$L/001"; mkdir "$L/009"
     CP_LOG_SRC=$T/src CP_CORE_SRC=$T/core "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 3"
     [ -d "$L/010" ] && [ ! -e "$L/001" ] || fail "$sh" "next save is not highest+1: $(ls "$L" | tr '\n' ' ')"
+    nested=$T/card/carplay_wireless
+    mkdir -p "$nested/logging"
+    cp -R "$ROOT/logging_MoreIncredibleBash/mod" "$nested/logging/"
+    cp "$ROOT/deploy/mib_sd/custom.sh" "$nested/custom.sh"
+    CP_LOG_SRC=$T/src CP_CORE_SRC=$T/core "$sh" "$nested/custom.sh" logging > /dev/null || fail "$sh" "SD menu logging"
+    [ -f "$L/011/tmp/carplay_hook.log" ] || fail "$sh" "SD menu logs not saved at card root"
 done
 echo "logging M.I.B.: highest+1 numbering, /tmp logs, SI dumps, cores once, verbose marker:$shells PASS"

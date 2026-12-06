@@ -27,6 +27,30 @@ The ZIP contains two M.I.B. folders. Copy the contents of the folder for the ope
 
 The [stock patch catalog](../stock-patches/README.md) records reference firmware identities, expected binary changes and the checks each patcher performs. The packager verifies the Wi-Fi payload hashes. The installer preserves the first stock backup of files it patches. Reference binaries from a particular firmware are useful for reproducing a change on the host.
 
+## Automated SD release
+
+GitHub Actions publishes `MIB2Q-CarPlay-SD.zip` and its SHA-256 checksum when a
+version tag starting with `v` or `MHI2Q-` is pushed. A manual workflow run
+builds the same ZIP as an Actions artifact. The ZIP contains one
+`carplay_wireless/` folder with the installer, uninstaller, logging script and
+GEM submenu setup.
+
+Copy `carplay_wireless/` into the root of an existing M.I.B. SD card. On the
+first copy run `py -3 J:\carplay_wireless\setup_menu.py` on Windows, replacing
+`J:` with your card's drive letter. On macOS or Linux, use `python3` and the
+path to the script on the card. It adds **Install**, **Uninstall** and
+**Logging** under **M.I.B. → CarPlay_Wireless** and keeps a backup of each
+launcher. Future releases can replace the files in `carplay_wireless/`
+without registering the menu again. **Logging** writes `carplay_logs/` to
+the card root.
+
+To make the SD ZIP locally after the normal installer build, run
+`python3 scripts/package_mib_sd.py`. The Actions build uses the pinned QNX
+toolchain image and its verified wireless pairing archive. Give this
+repository read access under the private GHCR package's **Manage Actions
+access**. A package owner can also supply a read-only package token as the
+`QNX_REGISTRY_TOKEN` Actions secret.
+
 ## 💾 The M.I.B. SD install
 
 For the owner-facing steps and supported firmware list, use the
