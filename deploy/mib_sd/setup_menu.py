@@ -58,17 +58,17 @@ def replace_launcher(path, content):
     backup = path.with_suffix(path.suffix + ".carplay-menu.bak")
     if not backup.exists():
         shutil.copy2(path, backup)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as out:
-        temporary = Path(out.name)
-        try:
+    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
+    temporary = Path(out.name)
+    try:
+        with out:
             out.write(content)
             out.flush()
             os.fsync(out.fileno())
-            out.close()
-            shutil.copymode(path, temporary)
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        shutil.copymode(path, temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def register(app):

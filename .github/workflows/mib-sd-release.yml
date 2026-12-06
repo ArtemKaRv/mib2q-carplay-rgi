@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: mib-sd-${{ github.ref }}
+
 jobs:
   menu-tests:
     runs-on: ubuntu-24.04
@@ -97,13 +100,16 @@ jobs:
         run: |
           cd dist
           sha256sum -c MIB2Q-CarPlay-SD.zip.sha256
-          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/release-assets"; then
-            if grep -Fxq MIB2Q-CarPlay-SD.zip "$RUNNER_TEMP/release-assets" &&
-               grep -Fxq MIB2Q-CarPlay-SD.zip.sha256 "$RUNNER_TEMP/release-assets"; then
+          if gh release view "$RELEASE_TAG" --json isDraft,assets > "$RUNNER_TEMP/existing-release.json"; then
+            if jq -e '[.assets[].name] as $names | (.isDraft | not) and
+              (($names | index("MIB2Q-CarPlay-SD.zip")) != null) and
+              (($names | index("MIB2Q-CarPlay-SD.zip.sha256")) != null)' \
+              "$RUNNER_TEMP/existing-release.json" > /dev/null; then
               echo "SD release for $RELEASE_TAG is already published."
-            else
-              gh release upload "$RELEASE_TAG" MIB2Q-CarPlay-SD.zip MIB2Q-CarPlay-SD.zip.sha256
+              exit 0
             fi
+            echo "::error::Release $RELEASE_TAG already exists without a complete published SD package."
+            exit 1
           else
             gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
               --title "MIB2Q CarPlay $RELEASE_TAG" \
