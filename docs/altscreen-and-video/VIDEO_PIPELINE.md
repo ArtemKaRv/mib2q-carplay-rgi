@@ -310,7 +310,7 @@ behavior remains unverified for this candidate. See
 - **`glFinish`** (`screen_egl_present.c:993`) is the ownership barrier before OMX may overwrite the sampled source buffer. Removing it to look faster corrupts frames.
 - **Re-targeting the external image each frame** (`screen_egl_present.c:966-979`) fixed verified stale-UV / solid-green frames on this Adreno 320 driver.
 
-Neither has been proven redundant. The loader join at `:961` is also an ownership barrier: no loader draw can race the first decoded frame. Texture coordinates flip **only V** (Screen buffers are top-left origin); the first colour run proved an extra S flip mirrored the picture (`screen_egl_present.c:935-937`). See [Landmines](../LANDMINES.md).
+Neither has been proven redundant. Texture coordinates flip **only V** (Screen buffers are top-left origin); the first colour run proved an extra S flip mirrored the picture (`screen_egl_present.c:935-937`). See [Landmines](../LANDMINES.md).
 
 ## 📊 Frame rate
 

@@ -206,10 +206,6 @@ cc -std=gnu99 -O1 -Wall -Wextra -Werror \
     -lpthread -o "$OUT/altscreen_readiness"
 "$OUT/altscreen_readiness"
 
-printf '%-32s ' altscreen_timing_test
-cc -std=gnu99 -O1 -Wall -Wextra -Werror tests/altscreen_timing_test.c -o "$OUT/altscreen_timing"
-"$OUT/altscreen_timing"
-
 printf '%-32s ' gl_program_cache_test
 cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
     -Ialtscreen_render/hostcheck -Icommon tests/gl_program_cache_test.c -o "$OUT/gl_program_cache"

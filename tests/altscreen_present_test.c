@@ -1,5 +1,4 @@
-/* Exercise the real waiting-loader -> direct-video ownership handoff.
- * GL/Screen hardware calls are replaced; no renderer state machine is mocked. */
+/* Exercise the real EGL presenter with GL/Screen hardware stubs. */
 #include <assert.h>
 #include <stdint.h>
 #include <time.h>
@@ -9,12 +8,12 @@ static int test_clock_gettime(clockid_t clock_id, struct timespec *now);
 #undef clock_gettime
 
 static screen_egl_present_t presenter;
-static volatile unsigned loader_posts, video_posts;
-static unsigned active_program, draws, finishes, refreshes, framebuffer, cache_draws;
+static unsigned blank_posts, video_posts, blank_clears;
+static unsigned active_program, draws, finishes, refreshes;
+static int blank_frame;
 static int fail_post, fail_interval, native_interval;
 static unsigned recovery_intervals, recovery_destroyed;
 static uint64_t fake_now_ns, finish_delay_ns, swap_delay_ns;
-static float first_loader_time = -1.0f;
 
 static int test_clock_gettime(clockid_t clock_id, struct timespec *now) {
     if (!fake_now_ns || clock_id != CLOCK_MONOTONIC) return clock_gettime(clock_id, now);
@@ -43,147 +42,84 @@ EGLBoolean eglWaitNative(EGLint engine) { (void)engine; return 1; }
 EGLint eglGetError(void) { return 0; }
 EGLBoolean eglSwapBuffers(EGLDisplay d,EGLSurface s) {
     (void)d;(void)s;
-    if (active_program == 11) __sync_add_and_fetch(&loader_posts, 1);
-    else {
-        assert((active_program == 22 || active_program == 33) && !presenter.loader_thread_started);
-        assert(presenter.loader_exited && finishes >= video_posts + 1);
-        if (fail_post) return 0;
+    if (fail_post) return 0;
+    if (blank_frame) {
+        ++blank_posts;
+    } else {
+        assert(active_program == 22 && finishes == draws);
         if (fake_now_ns) fake_now_ns += swap_delay_ns;
-        __sync_add_and_fetch(&video_posts, 1);
+        ++video_posts;
     }
-    return 1; /* hidden-window case: swap doesn't pace the loader */
+    return 1;
 }
 GLenum glGetError(void) { return GL_NO_ERROR; }
-void glBindFramebuffer(GLenum target, GLuint id) { assert(target == GL_FRAMEBUFFER); framebuffer=id; }
 void glUseProgram(GLuint p) { active_program = p; }
 void glFinish(void) {
     ++finishes;
     if (fake_now_ns) fake_now_ns += finish_delay_ns;
 }
 void glViewport(GLint x,GLint y,GLsizei w,GLsizei h)
-{ assert(x == 0 && y == 0 && ((w == 1440 && h == 542) || (w == PRISM_CACHE_WIDTH && h == PRISM_CACHE_HEIGHT))); }
+{ assert(x == 0 && y == 0 && w == 1440 && h == 542); }
 void glDisable(GLenum c) { (void)c; }
 void glUniform1i(GLint l,GLint v) { (void)l;(void)v; }
-void glUniform1f(GLint l,GLfloat v) {
-    if(active_program==11 && l==7 && first_loader_time<0.0f)first_loader_time=v;
-}
-void glUniform2f(GLint l,GLfloat x,GLfloat y) { (void)l;(void)x;(void)y; }
-void glUniform4fv(GLint l,GLsizei count,const GLfloat *v)
-{ (void)l;assert(count==1 && v); }
 void glClearColor(GLfloat r,GLfloat g,GLfloat b,GLfloat a)
 { assert(r==0 && g==0 && b==0 && a==1); }
 void glClear(GLbitfield mask)
-{ assert(mask==GL_COLOR_BUFFER_BIT && active_program==11); }
+{
+    assert(mask == GL_COLOR_BUFFER_BIT);
+    blank_frame = 1;
+    ++blank_clears;
+}
 void glActiveTexture(GLenum t) { (void)t; }
 void glBindTexture(GLenum t,GLuint id) { (void)t;(void)id; }
 void glEnableVertexAttribArray(GLuint i) { (void)i; }
-void glDisableVertexAttribArray(GLuint i) { (void)i; }
 void glVertexAttribPointer(GLuint i,GLint n,GLenum t,GLboolean b,GLsizei s,const void *p)
 { (void)i;(void)n;(void)t;(void)b;(void)s;assert(p); }
 void glDrawArrays(GLenum mode,GLint first,GLsizei count)
 {
-    assert(first==0);
-    if(active_program==11) assert(mode==GL_TRIANGLES && count==12);
-    else assert(mode==GL_TRIANGLE_STRIP && count==4);
-    if (framebuffer) ++cache_draws;
+    assert(mode == GL_TRIANGLE_STRIP && first == 0 && count == 4);
+    blank_frame = 0;
     ++draws;
 }
 static void refresh(GLenum target,GLeglImageOES image) {
     assert(target == GL_TEXTURE_EXTERNAL_OES && image == (void *)3); ++refreshes;
 }
-static void wait_for_loader(unsigned count) {
-    for (int i = 0; i < 100 && loader_posts < count; ++i) {
-        struct timespec pause = {0,10000000L}; nanosleep(&pause,NULL);
-    }
-    assert(loader_posts >= count);
-}
 int main(void) {
     GLuint texture = 77;
     EGLImageKHR image = (void *)3;
-    unsigned stopped_posts, first_draws;
     alarm(5);
     memset(&presenter,0,sizeof(presenter));
     presenter.width=1440; presenter.height=542;
-    presenter.program=22; presenter.loader_program=11;
-    presenter.loader_u_itime=7;
-    presenter.logo_texture=7; presenter.sig_texture=8;
+    presenter.program=22;
     presenter.source_count=1; presenter.textures=&texture; presenter.images=&image;
     presenter.image_target_texture=refresh;
     pthread_mutex_init(&presenter.gl_lock,NULL); presenter.gl_lock_initialized=1;
-    assert(unsetenv("DISABLE_SIGNATURE")==0);
-    assert(screen_egl_present_start_loader(&presenter)==0);
-    assert(presenter.loader_show_signature);
-    assert(loader_posts>=1 && fabsf(first_loader_time-PRISM_START_MS/1000.0f)<0.001f);
-    assert(screen_egl_present_start_loader(&presenter)==0); /* idempotent */
-    wait_for_loader(2);
-    assert(screen_egl_present_frame(&presenter,0,1024)==0);
-    stopped_posts=loader_posts; first_draws=draws;
-    for(int i=0;i<10;i++) assert(screen_egl_present_frame(&presenter,0,1024)==0);
-    assert(loader_posts==stopped_posts && video_posts==11);
-    assert(draws==first_draws+10 && refreshes==11 && finishes==11);
-    fail_post=1;
-    assert(screen_egl_present_frame(&presenter,0,1024)<0);
-    assert(loader_posts==stopped_posts && video_posts==11);
-    fail_post=0;
-    assert(setenv("DISABLE_SIGNATURE","0",1)==0);
-    assert(screen_egl_present_start_loader(&presenter)==0);
-    assert(presenter.loader_show_signature);
-    wait_for_loader(stopped_posts+1);
-    assert(screen_egl_present_frame(&presenter,0,1024)==0);
-    assert(!presenter.loader_thread_started && presenter.loader_exited);
+    /* A fresh blank post covers the window without sampling any video or art.
+     * The very first decoded picture uses the full direct-video draw. */
+    assert(screen_egl_present_post_blank(&presenter) == 0);
+    assert(blank_posts == 1 && blank_clears == 1 && draws == 0);
+    assert(screen_egl_present_frame(&presenter, 0, 1024) == 0);
+    assert(video_posts == 1 && draws == 1 && finishes == 1 && refreshes == 1);
+    for (int i = 0; i < 10; ++i)
+        assert(screen_egl_present_frame(&presenter, 0, 1024) == 0);
+    assert(blank_posts == 1 && video_posts == 11);
+    assert(draws == 11 && refreshes == 11 && finishes == 11);
 
-    /* Flight uses one cached-art draw, then one external-video draw per tick.
-     * Real time controls completion: it does not need another phone frame. */
-    presenter.transition_program=33;
-    presenter.transition_fbo=44;
-    assert(setenv("DISABLE_SIGNATURE","1",1)==0);
-    assert(screen_egl_present_start_loader(&presenter)==0);
-    assert(!presenter.loader_show_signature);
-    screen_egl_present_stop_loader(&presenter);
-    fake_now_ns=1000000000ULL;
-    unsigned cache_before=cache_draws, video_before=video_posts;
-    for (int i=0;i<8;i++) {
-        fake_now_ns=1000000000ULL+(uint64_t)i*100000000ULL;
-        assert(screen_egl_present_frame(&presenter,0,1024)==0);
-        assert(screen_egl_present_transition_active(&presenter)==(i<7));
-        assert(cache_draws==cache_before+1);
-        assert(active_program==(i<7?33u:22u));
-    }
-    assert(video_posts==video_before+8);
-    for(int i=0;i<10;i++) assert(screen_egl_present_frame(&presenter,0,1024)==0);
-    assert(cache_draws==cache_before+1 && active_program==22);
-    fake_now_ns=0;
-    assert(setenv("DISABLE_SIGNATURE","",1)==0);
-    assert(screen_egl_present_start_loader(&presenter)==0);
-    assert(presenter.loader_show_signature);
-    assert(!presenter.transition_active && presenter.transition_pending);
-    screen_egl_present_stop_loader(&presenter);
-    presenter.transition_program=0;
+    fail_post = 1;
+    assert(screen_egl_present_frame(&presenter, 0, 1024) < 0);
+    assert(screen_egl_present_post_blank(&presenter) < 0);
+    assert(blank_posts == 1 && video_posts == 11);
+    fail_post = 0;
 
-    /* The one-second minimum is armed once per stream. Repeated pending
-     * notifications/source attachment cannot turn it into a sliding timer. */
-    fake_now_ns=1000000000ULL;
-    presenter.loader_thread_started=1; /* clock-only fixture, no live thread */
-    presenter.loader_stream_pending=0;
-    screen_egl_present_set_stream_pending(&presenter,1);
-    assert(screen_egl_present_loader_hold_remaining_ms(&presenter)==1000);
-    fake_now_ns=1750000000ULL;
-    screen_egl_present_set_stream_pending(&presenter,1);
-    assert(screen_egl_present_loader_hold_remaining_ms(&presenter)==250);
-    fake_now_ns=2100000000ULL;
-    screen_egl_present_set_stream_pending(&presenter,1);
-    assert(screen_egl_present_loader_hold_remaining_ms(&presenter)==0);
-    screen_egl_present_set_stream_pending(&presenter,0);
-    screen_egl_present_set_stream_pending(&presenter,1);
-    assert(screen_egl_present_loader_hold_remaining_ms(&presenter)==1000);
-    presenter.loader_thread_started=0;
-    presenter.loader_stream_pending=0;
-    fake_now_ns=0;
+    /* Reconnect clears the previous generation and switches directly to video. */
+    assert(screen_egl_present_post_blank(&presenter) == 0);
+    assert(blank_posts == 2 && blank_clears == 3 && draws == 12);
+    assert(screen_egl_present_frame(&presenter, 0, 1024) == 0);
+    assert(video_posts == 12 && draws == 13);
 
     /* A cheap swap does not establish a cheap callback: OMX cannot reuse the
-     * sampled source until glFinish has completed. Use a fake clock after the
-     * real loader join to reproduce the timing blind spot deterministically,
-     * without pretending to benchmark the QNX GPU on a host. */
+     * sampled source until glFinish has completed. Inject both delays with a
+     * fake clock to check the probe without relying on host timing. */
     presenter.timing_enabled = 1;
     fake_now_ns = 1000000000ULL;
     finish_delay_ns = 50000000ULL;
@@ -203,12 +139,12 @@ int main(void) {
     assert(presenter.pace_arrival_sum_ns == 3 * 50300000ULL);
     assert(presenter.pace_swap_sum_ns == 4 * 300000ULL);
     assert(presenter.pace_swap_max_ns == 300000ULL);
-    assert(presenter.stages[6].samples == 4 && presenter.stages[6].max_us == 50000);
-    assert(presenter.stages[7].samples == 4 && presenter.stages[7].max_us == 300);
-    assert(presenter.stages[9].samples == 4 && presenter.stages[9].max_us == 50300);
-    assert(presenter.stages[9].over_33ms == 4 && !presenter.stages[9].over_66ms);
+    assert(presenter.stages[5].samples == 4 && presenter.stages[5].max_us == 50000);
+    assert(presenter.stages[6].samples == 4 && presenter.stages[6].max_us == 300);
+    assert(presenter.stages[8].samples == 4 && presenter.stages[8].max_us == 50300);
+    assert(presenter.stages[8].over_33ms == 4 && !presenter.stages[8].over_66ms);
     screen_egl_present_reset_timing(&presenter);
-    assert(!presenter.stages[9].samples && presenter.timing_startup_pending);
+    assert(!presenter.stages[8].samples && presenter.timing_startup_pending);
     assert(!presenter.pace_work_samples && !presenter.pace_last_entry_ns);
     puts("altscreen_present_test: injected glFinish=50 ms, swap=0.3 ms -> full present=50.3 ms (~19.88 fps), not a hardware measurement");
     fake_now_ns = finish_delay_ns = swap_delay_ns = 0;
@@ -223,6 +159,6 @@ int main(void) {
     assert(screen_egl_present_recover_output(&presenter) == 0 && recovery_intervals == 3);
     assert(presenter.images == &image && presenter.textures == &texture); /* no OMX source replacement */
     pthread_mutex_destroy(&presenter.gl_lock);
-    puts("altscreen_present_test: loader stops/joins, one-pass video, no loader redraw, UV/lifetime barrier, reconnect PASS");
+    puts("altscreen_present_test: blank handoff, one-pass video, UV/lifetime barrier, reconnect PASS");
     return 0;
 }

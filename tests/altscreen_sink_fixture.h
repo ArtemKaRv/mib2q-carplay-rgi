@@ -21,14 +21,15 @@ static pthread_t callback_thread;
 static void (*recycle_observer)(OMX_BUFFERHEADERTYPE *);
 static void (*present_observer)(unsigned);
 static unsigned last_present_slot;
-static unsigned transition_until_present, waiting_posts, waiting_before_deinit, waiting_stops;
-static int waiting_error;
+static unsigned blank_posts, blank_posts_at_deinit;
+static int blank_error;
 
 OMX_ERRORTYPE OMX_Init(void) {
     ++init_attempts;
+    assert(av_sink_loader_ready());
     return OMX_ErrorInsufficientResources;
 }
-OMX_ERRORTYPE OMX_Deinit(void) { waiting_before_deinit=waiting_posts; return OMX_ErrorNone; }
+OMX_ERRORTYPE OMX_Deinit(void) { blank_posts_at_deinit = blank_posts; return OMX_ErrorNone; }
 OMX_ERRORTYPE OMX_GetHandle(OMX_HANDLETYPE *h, OMX_STRING n, OMX_PTR p, OMX_CALLBACKTYPE *c) {
     (void)h;
     (void)n;
@@ -60,14 +61,10 @@ static OMX_ERRORTYPE stub_freebuf(OMX_HANDLETYPE h, OMX_U32 port, OMX_BUFFERHEAD
     return OMX_ErrorNone;
 }
 
-screen_egl_present_t *screen_egl_present_create_output(int w, int h, volatile int *m,
-                                                       volatile int *s) {
+screen_egl_present_t *screen_egl_present_create_output(int w, int h) {
     (void)w;
     (void)h;
-    (void)m;
-    (void)s;
-    assert(0);
-    return NULL;
+    return (screen_egl_present_t *)1;
 }
 int screen_egl_present_attach_sources(screen_egl_present_t *p, unsigned int n) {
     (void)p;
@@ -75,20 +72,10 @@ int screen_egl_present_attach_sources(screen_egl_present_t *p, unsigned int n) {
     assert(0);
     return -1;
 }
-int screen_egl_present_start_loader(screen_egl_present_t *p) {
-    assert(p); ++waiting_posts; return waiting_error;
-}
-void screen_egl_present_stop_loader(screen_egl_present_t *p) {
-    assert(p); ++waiting_stops;
-}
-void screen_egl_present_set_stream_pending(screen_egl_present_t *p, int pending) {
-    (void)p;
-    (void)pending;
-}
-int screen_egl_present_transition_active(screen_egl_present_t *p) { (void)p; return presents < transition_until_present; }
-long screen_egl_present_loader_hold_remaining_ms(screen_egl_present_t *p) {
-    (void)p;
-    return 0;
+int screen_egl_present_post_blank(screen_egl_present_t *p) {
+    assert(p);
+    ++blank_posts;
+    return blank_error;
 }
 void *screen_egl_present_source_pointer(screen_egl_present_t *p, unsigned int n) {
     (void)p;

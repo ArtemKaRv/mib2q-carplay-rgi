@@ -5,7 +5,7 @@
  * maneuver popup/backing planes {98,101,102}.  Every new CarPlay session starts in 81.  Context
  * 80 is permitted after RouteGuidance starts its BAP session; KDK visibility follows stock BAP.
  * Takeover waits for the renderer's first
- * posted PRISM/video frame; ownership intent still starts immediately. Disconnect restores 74.
+ * posted blank/video frame; ownership intent still starts immediately. Disconnect restores 74.
  *
  * The CarPlay supervisor keeps both renderers alive for the dio_manager generation, so windows
  * 98/99 exist throughout the session. The only connected-session transition is 81 -> 80 after
@@ -240,8 +240,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     /** Called by the stock NAV_VIEW_SIZE_CHOICE model: value 0=fullscreen, value 1=smallscreen. */
     public static void setViewAreaMode(int mode) {
         mode = (mode == VIEWAREA_SMALLSCREEN) ? VIEWAREA_SMALLSCREEN : VIEWAREA_FULLSCREEN;
-        /* Renderer starts before RTSP 111 and needs the mode independently of
-         * the hook so its loader uses the correct physical safe area. */
+        /* Legacy renderers use the view mode to position their startup art. */
         AltscreenControlServer.setViewAreaMode(mode);
         synchronized (LOCK) {
             if (desiredViewAreaMode == mode) return;

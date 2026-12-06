@@ -149,7 +149,7 @@ libairplay cannot render straight to the cluster. `screenstream.c` `_SelectDispl
 
 | Renderer | Displayable | Content |
 |---|---|---|
-| `altscreen_render` | `99` | CarPlay cluster video / PRISM loader (`altscreen_render/screen_egl_present.c:45`) |
+| `altscreen_render` | `99` | CarPlay cluster video (`altscreen_render/screen_egl_present.c:45`) |
 | `maneuver_render` | `98` | Maneuver popup overlay (`maneuver_render/platform_qnx.c:4`) |
 
 Java selects the context: `81 = {99}` when there is no navigation and `80 = {98, 101, 102, 99}` when navigation is active (`java_patch/com/luka/carplay/core/AltScreenModule.java:41-46`, `java_patch/de/audi/tghu/fwhmi/DisplayManagerMIB2High.java:170-172`). The two renderers are **layered in one context**, not a mode switch of one renderer. Ownership starts at `connected || videoAvailable` and waits for the renderer's first `VIDEO_OFF` or `VIDEO_ON`; the full state machine is in [Cluster Contexts](../cluster-and-rgi/CLUSTER_CONTEXTS.md). The old `c_render` name no longer exists in the tree. See [Video Pipeline](VIDEO_PIPELINE.md) and [Cluster and RGI overview](../cluster-and-rgi/README.md). **[code]**

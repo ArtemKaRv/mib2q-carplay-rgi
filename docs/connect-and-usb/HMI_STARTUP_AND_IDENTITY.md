@@ -39,7 +39,7 @@ flowchart TB
 
 `TerminalModeBapCombi.ActiveDeviceStateListener.updateActiveDeviceState()` calls `CarPlayApp.onActivate()` already on **ACTIVATING** (`java_patch/de/audi/app/terminalmode/combi/TerminalModeBapCombi.java:89-111`), without waiting for ACTIVE or a main-video frame. The lifecycle worker starts `AltScreenModule`, whose `start()` sets `connected = true` and `desiredCtx = CTX_CLUSTER_MAP` (81) (`java_patch/com/luka/carplay/core/AltScreenModule.java:423-428`). Its single cluster worker applies the context on logical terminal 1 with a bounce through ctx 72 and a 180 ms settle on first capture (`AltScreenModule.java:47-48`). Ownership afterwards is `connected || videoAvailable` (`:306-307`), not readiness of main 110. **[code]**
 
-Displayable 99 belongs to the persistent `altscreen_render`, whose early RGBA loader draws its own image before any H.264/111 decode (`altscreen_render/screen_egl_present.c`, loader in `altscreen_render/loader/`); the first presented decoded frame replaces it. Early visibility of 99 therefore says nothing about main 110 or the stock TerminalMode transition. See [Cluster Loader](../altscreen-and-video/CLUSTER_LOADER.md).
+Displayable 99 belongs to the persistent `altscreen_render`. It posts a blank frame before OMX startup, allowing the cluster to switch away from the stock encoder. The first decoded cluster frame replaces the blank frame. See [Cluster Loader](../altscreen-and-video/CLUSTER_LOADER.md).
 
 ## ⚙️ Who physically requests main context 78
 

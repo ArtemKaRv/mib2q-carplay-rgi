@@ -122,30 +122,6 @@ static void stop_and_fault_tests(void) {
     recycle_error = 0;
     g_ss.omxError = 0;
 }
-static void flight_updates(int newer_picture) {
-    OMX_BUFFERHEADERTYPE b[3]={{0}},*ptrs[3]={b,b+1,b+2};
-    unsigned before=presents,base=recycled;
-    b[0].nFilledLen=b[2].nFilledLen=1024;
-    g_ss.outBufs=ptrs;g_ss.nOutBufs=3;
-    g_ss.running=g_ss.winReady=g_ss.started=1;
-    g_ss.callbacksClosing=g_ss.omxError=0;g_ss.mailbox=1;
-    transition_until_present=before+5;
-    gpu_block=1;gpu_entered=0;
-    assert(!_StartPresentThread(&g_ss));
-    _OnFillDone(&component,&g_ss,b);
-    pthread_mutex_lock(&gpu_lock);
-    while(!gpu_entered)pthread_cond_wait(&gpu_cond,&gpu_lock);
-    pthread_mutex_unlock(&gpu_lock);
-    _OnFillDone(&component,&g_ss,b+1); /* empty cannot replace held picture */
-    if(newer_picture)_OnFillDone(&component,&g_ss,b+2);
-    pthread_mutex_lock(&gpu_lock);gpu_block=0;pthread_cond_broadcast(&gpu_cond);pthread_mutex_unlock(&gpu_lock);
-    wait_recycled(base+2+(unsigned)newer_picture);
-    _DrainCallbacksAndPresenter(&g_ss);
-    assert(presents==before+5 && last_present_slot==(newer_picture?2u:0u));
-    assert(recycled==base+2+(unsigned)newer_picture);
-    transition_until_present=0;
-}
-
 int main(void) {
     OMX_BUFFERHEADERTYPE only = {0}, *ptr = &only;
     unsigned before;
@@ -171,41 +147,31 @@ int main(void) {
     present_and_wait(&only);
     assert(presents == before + 1 && av_sink_video_ready());
     _DrainCallbacksAndPresenter(&g_ss);
-    /* One decoded picture must finish the transition without input/refills.
-     * It remains client-owned until the final GPU read, then returns once. */
-    g_ss.running=g_ss.winReady=g_ss.started=1;
-    g_ss.callbacksClosing=0;
-    before=presents;
-    unsigned recycle_before=recycled;
-    transition_until_present=before+5;
-    assert(!_StartPresentThread(&g_ss));
-    present_and_wait(&only);
-    assert(presents==before+5 && recycled==recycle_before+1);
-    _DrainCallbacksAndPresenter(&g_ss);
-    transition_until_present=0;
-    flight_updates(0);
-    flight_updates(1);
     stop_and_fault_tests();
-    /* Disconnect freezes the RGBA surface: no Apple flash before stock takeover. */
-    g_ss.decoder=NULL;g_ss.omxInitialized=1;
-    g_ss.present=(screen_egl_present_t *)1;
-    g_ss.inBufs=NULL;g_ss.outBufs=NULL;g_ss.freeIn=NULL;
-    unsigned waiting_before=waiting_posts;
-    g_ss.loaderReady=1;
-    unsigned stops_before=waiting_stops;
-    _Teardown(&g_ss,0);
-    assert(waiting_posts==waiting_before && waiting_before_deinit==waiting_before);
-    assert(waiting_stops==stops_before+1 && !av_sink_loader_ready());
-    /* Even an early session with no OMX component stops its waiting thread. */
-    _Teardown(&g_ss,0);
-    assert(waiting_posts==waiting_before && waiting_stops==stops_before+2);
-    g_ss.callbacksClosing=0;
-    av_sink_set_layout(1,0,0);
-    assert(waiting_posts==waiting_before); /* View changes cannot revive idle PRISM. */
-    waiting_error=-1;
-    assert(_StartLoader(&g_ss)==-1 && !av_sink_loader_ready());
-    waiting_error=0;
-    assert(!_StartLoader(&g_ss) && av_sink_loader_ready());
+    /* Teardown preserves the last picture while Java restores the stock context. */
+    g_ss.decoder = NULL;
+    g_ss.omxInitialized = 1;
+    g_ss.present = (screen_egl_present_t *)1;
+    g_ss.inBufs = NULL;
+    g_ss.outBufs = NULL;
+    g_ss.freeIn = NULL;
+    unsigned before_blank = blank_posts;
+    g_ss.blankReady = 1;
+    _Teardown(&g_ss, 0);
+    assert(blank_posts == before_blank && blank_posts_at_deinit == before_blank);
+    assert(!av_sink_loader_ready());
+    _Teardown(&g_ss, 0);
+    av_sink_set_layout(1, 0, 0);
+    assert(blank_posts == before_blank);
+
+    /* A reconnect can post readiness before OMX callbacks reopen. Failed
+     * swaps must leave Java on the stock context. */
+    assert(g_ss.callbacksClosing);
+    blank_error = -1;
+    assert(_PostBlank(&g_ss) == -1 && !av_sink_loader_ready());
+    blank_error = 0;
+    assert(_PostBlank(&g_ss) == 0 && av_sink_loader_ready());
+    assert(blank_posts == before_blank + 2);
     g_ss.present=NULL;
     pthread_cond_destroy(&gpu_cond);
     pthread_cond_destroy(&g_ss.cond);

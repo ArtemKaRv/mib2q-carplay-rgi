@@ -4,7 +4,7 @@
  * The H.264 DATA path is separate (libairplay hook -> altscreen_render :19831).  This is the
  * CONTROL path: altscreen_render connects here (client) and sends 4-byte events reporting whether
  * the CarPlay 111 cluster video is flowing (0x81 VIDEO_ON / 0x82 VIDEO_OFF).
- * LOADER_READY (0x83) confirms a fresh PRISM frame for the current stream. VIDEO_OFF
+ * LOADER_READY (0x83) confirms a startup frame was posted for the current stream. VIDEO_OFF
  * invalidates readiness: an idle surface can still contain the previous phone picture.
  * All events echo the current CMD_READINESS epoch in bytes 1..3. Lifecycle stop/start
  * invalidates old events even when the control socket stays connected.
