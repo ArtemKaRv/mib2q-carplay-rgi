@@ -81,7 +81,12 @@ carplay_build_hook() {
   [ "$WIRELESS_ALT_QEMU" = "1" ] && CFLAGS_EXTRA="$CFLAGS_EXTRA -DCARPLAY_WIRELESS_ALT_QEMU=1"
   if [ "$HOOK_WIRELESS" = "1" ]; then
       CFLAGS_EXTRA="$CFLAGS_EXTRA -DCARPLAY_WIRELESS_ALT=1"
-      QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_pairing.py" || return 1
+      if [ -n "${QNX_PAIRING_ARCHIVE:-}" ]; then
+          mkdir -p "$PROJECT_DIR/build/wireless-sdk" || return 1
+          cp "$QNX_PAIRING_ARCHIVE" "$PROJECT_DIR/build/wireless-sdk/libwireless_pairing.a" || return 1
+      else
+          QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_pairing.py" || return 1
+      fi
       QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_opus.py" || return 1
       cp "$PROJECT_DIR/build/wireless-codecs/opus-1.5.2/COPYING" "$PROJECT_DIR/$OUTDIR_REL/opus-LICENSE.txt" || return 1
   fi
