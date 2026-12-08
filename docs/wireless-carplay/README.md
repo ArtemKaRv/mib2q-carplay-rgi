@@ -22,13 +22,37 @@ The table records the results of running those checks independently on stock fil
 | MHI2Q firmware | AirPlay receiver | Bluetooth stack | Smartphone Integrator | Installer outcome |
 | --- | --- | --- | --- | --- |
 | US P5087, ER P5092, JP P1017 | Pass | Pass | Pass | Proceeds with wireless installation |
-| CN K1004, CN P1404 | No matching profile | Pass | Pass | Skips the wireless component and keeps wired CarPlay available |
-| US P5145, ER P5152 | Unverified | Unverified | Unverified | Stock files needed for verification |
+| CN K1004, CN P1404 | Pass, layout detected | Pass | Pass, layout detected | Proceeds with wireless installation. An owner's P1404 car connected with a trial adapter ([#144](https://github.com/luka-dev/mib2q-carplay-rgi/pull/144)); the adapter in this repository has yet to run on a CN car |
+| US P5145 | Pass | Pass | Pass | Proceeds with wireless installation. Checked by the installer on an owner's car, where wireless CarPlay then connected ([#129](https://github.com/luka-dev/mib2q-carplay-rgi/issues/129)); the stock files have not been inspected here |
+| ER P5152 | Pass | Pass | Pass | Proceeds with wireless installation. Checked by the installer on an owner's car (MU1329), where wireless CarPlay then connected ([#136](https://github.com/luka-dev/mib2q-carplay-rgi/issues/136)); the stock files have not been inspected here |
 
-All five inspected receivers contain the AirPlay version string `210.81`. The CN
-libraries have different binary layouts. The wireless integration depends on
-functions inside the receiver, so the installer checks the library itself.
-Its log includes the SHA-256 of an unmatched library to identify the exact build.
+All five inspected receivers contain the AirPlay version string `210.81` and the same
+receiver code. US, ER and JP share one binary layout; CN K1004 and CN P1404 each place the
+functions at different addresses. The wireless integration depends on functions inside the
+receiver, so the installer locates them in the unit's own library: exported functions by
+name, internal ones by an instruction signature that must occur exactly once. It writes the
+addresses to `/mnt/app/root/hooks/airplay210.profile` on every firmware, US/ER/JP included,
+and the hook checks the same pinned bytes at those addresses again before it touches the
+receiver. The hook carries no addresses of its own, so without a valid profile it leaves the
+receiver alone. A library where any function
+is missing, changed or ambiguous is skipped, and the log gives the reason and the library's
+SHA-256. Detection confirms that the pinned functions are present and unchanged; it cannot
+stand in for a drive, and CN audio uses receiver classes that differ from the US build.
+
+The Smartphone Integrator differs between trains in the same way. Its connect listener keeps
+the connect method in slot `+0x18` on US P5087 and in slot `+0x10` on CN K1004 and P1404
+(P1002 is reported the same in [#143](https://github.com/luka-dev/mib2q-carplay-rgi/pull/143)),
+and the job class has five virtual methods on US and six on CN. The adapter reads both numbers
+from the unit's own Smartphone Integrator code and stays out when the code does not have the
+expected shape. With a fixed `+0x18` the adapter never became ready on a CN unit: the iPhone
+showed the CarPlay prompt and the connection did not complete
+([#126](https://github.com/luka-dev/mib2q-carplay-rgi/issues/126)).
+
+The QEMU [stock210 fixture](../../tests/carplay_lab/qnx/wireless_hook_fixture.py) boots either
+CN receiver with `CARPLAY_LAB_AIRPLAY=<libairplay.so>`. With the installer's profile, both
+complete the same pairing, encrypted control, screen, PCM and microphone sequence as the US
+receiver; without it the hook stays out, on the US receiver too. The fixture runs the US `dio_manager` and emulated
+audio and video sinks, so the CN `dio_manager` and real audio output remain car tests.
 [Installer check](../../deploy/binpatch/wireless_install.py) · [Runtime compatibility check](../../hook/wireless/stock210_abi.c).
 
 ## 📋 Current status
@@ -109,8 +133,9 @@ must not install the stock210 hook candidate.
 Run from the repository root. Prerequisites are the local
 `qnx65-armv7-toolchain:latest` C image and explicit `8.5-rust` image
 (see [toolchain reproduction](STOCK210_HU_TEST.md#-build-and-baseline)), pinned firmware inputs under
-`Firmwares/HU`, and owner-provided SDK sources under `Refferences/Carplay`.
-Those external inputs are not committed here.
+`Firmwares/HU` for the firmware review. The production pairing archive builds
+from the pairing subset of `wireless/vendor/carplay/sdk/AccessorySDK/` and the project's QNX shim.
+[Pairing archive build](../../hook/wireless/README.md)
 
 ```sh
 python3 wireless/si/build_si_review.py --full-cycle
